@@ -6700,8 +6700,13 @@ std::uint64_t proxy_console_slot70(DeviceProxy* self, std::uint64_t caller, std:
                              "console slot 133; publishing nothing (its V# base would not be rebased or pulled)\n");
             return hr_to_u64(E_NOTIMPL);
         }
+        // SDK correction (GDKX 10.0.26100 d3d12_xs.h: the record is D3D12XBOX_SHADER_RESOURCE_VIEW_DESC, +0x08 is
+        // Shader4ComponentMapping = 0x1688, not a byte count). The V# byte size the native descriptor encodes is the
+        // buffer description's Width (NumElements * element size = 0x20 * 4 = 0x80), so publish and validate 0x80 bytes,
+        // not 0x1688.
+        const std::uint64_t v_bytes = resource->Width;
         const std::uint64_t placed_offset = block - placed_base;
-        if (declared > placed_width - placed_offset) {
+        if (!v_bytes || v_bytes > placed_width - placed_offset) {
             g_slot70_matrix_range_refused.fetch_add(1, std::memory_order_relaxed);
             if (!g_slot70_matrix_range_logged.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr,
@@ -6710,7 +6715,7 @@ std::uint64_t proxy_console_slot70(DeviceProxy* self, std::uint64_t caller, std:
                              declared);
             return hr_to_u64(E_NOTIMPL);
         }
-        if (!readable_range(reinterpret_cast<const void*>(block), declared)) {
+        if (!readable_range(reinterpret_cast<const void*>(block), v_bytes)) {
             g_slot70_matrix_unreadable.fetch_add(1, std::memory_order_relaxed);
             if (!g_slot70_matrix_logged.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr,
@@ -6722,7 +6727,7 @@ std::uint64_t proxy_console_slot70(DeviceProxy* self, std::uint64_t caller, std:
         std::uint32_t descriptor[8] = {};
         descriptor[0] = static_cast<std::uint32_t>(block & 0xFFFFFFFFu);
         descriptor[1] = static_cast<std::uint32_t>((block >> 32) & 0xFFFFu);  // stride 0 in bits 29:16
-        descriptor[2] = declared;
+        descriptor[2] = static_cast<std::uint32_t>(v_bytes);
         descriptor[3] = 0x30000FACu;  // raw OOB select + identity destination select (never read for a matrix V#)
         // The V# is 16 bytes; the following 16 bytes of a 32-byte descriptor stay as the title left them.
         std::memcpy(reinterpret_cast<void*>(a3), descriptor, 16);

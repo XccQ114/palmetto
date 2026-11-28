@@ -349,6 +349,7 @@ inline constexpr Switch kSwitches[] = {
     {"PALMETTO_TITLE_PRESENT_KEYS", Kind::exact_one, "port/src/main.cpp:10094", true},
     {"PALMETTO_TITLE_PULL_COALESCE", Kind::switch_on, "port/src/vulkan_backend.h:1112", true},
     {"PALMETTO_TITLE_PULL_TRACE", Kind::switch_on, "port/src/vulkan_backend.h:1111", true},
+    {"PALMETTO_TITLE_RECORD_COMPLETE", Kind::exact_one, "port/shims/appnotify.cpp:536", true},
     {"PALMETTO_TITLE_SESSION3_COMPLETE", Kind::exact_one, "port/src/main.cpp:10129", true},
     {"PALMETTO_TITLE_SUBSCRIBER_START", Kind::exact_one, "port/src/main.cpp:10251", true},
     {"PALMETTO_TITLE_VA", Kind::switch_on, "port/shims/d3d12_vulkan_device.cpp:3560", true},

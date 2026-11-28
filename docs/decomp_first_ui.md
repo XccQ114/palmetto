@@ -2420,3 +2420,34 @@ Team push (agents A/B/C/E/F/G on the merged tree, HEAD `50426e074` + subscriber 
 So the port now *reads* the title's UI atlas bytes and can publish them as T#s, but the title's own UI draws never run
 to sample them. The remaining gate is the streamed-loading content producer (session-3 record completion -> page flow),
 not the descriptor/image path.
+
+### 20.33 GDKX SDK reference: slot-70 identity, the matrix V# size bug, and the page-mapping publication
+
+The GDKX 10.0.26100 SDK (agent H) identifies the device-slot map exactly: **slot 70 =
+`ID3D12Device::CreatePlacedRawShaderResourceViewX(resource desc, D3D12XBOX_SHADER_RESOURCE_VIEW_DESC*, dest CPU
+handle)`**; the 0x40-byte record is that view desc (`+0x00 Format`, `+0x04 ViewDimension`, `+0x08
+Shader4ComponentMapping`, `+0x10 buffer/TEX SRV union`, `+0x28 ResourceLocation`, `+0x30 ImageFormat`, `+0x34
+MemoryType`, `+0x38 WarnLOD`, `+0x3C PerfModulation`), and it writes the native 16-byte V# / 32-byte T# descriptor.
+Three concrete corrections followed, now in the tree:
+
+- **the matrix V# byte size was wrong:** record `+0x08` is `Shader4ComponentMapping = 0x1688`, not a byte count. The
+  publication now declares the buffer size `Width = 0x80` (`NumElements*4`) and validates/pulls only those 128 bytes
+  (commit for `menus-r88`), instead of declaring/pulling 5,768 bytes;
+- the texture-shaped publication's ViewDimension and mip/slice range come from the record (the SDK's rule), and the
+  `+0x3C` word is `TexturePerfModulation`, not a flag;
+- **image format 0x38 = 56 is the hardware 8_8_8_8_UNORM**, so a compose T# in format 56 names an `R8G8B8A8_UNORM`
+  creation (0x1c/0x41) rather than being a mismatch - a lead for the black sampled-content path.
+
+Agent I read the SDK memory model: the CPU-readable and GPU-view halves of a reservation are **not aliases**. The CPU
+half (`XMEM_CPU|XMEM_MAPPABLE`, PAGE_READWRITE) is not in the GPU page tables; GPU-view pages (`XMEM_GRAPHICS`,
+PAGE_NOACCESS|PAGE_GRAPHICS_NOACCESS) arrive only through a registered page pool plus `CopyPageMappingsBatchX`
+(GPU-timeline). Our tree stubs console slot 74 (S_OK), and slot 31 only edits xmem host views - it never copies mapped
+pool pages into the stand-in or mirrors them into the paired CPU window. That is the missing host-side step behind the
+empty pair imports; the patch plan (P1 window-kind decode, P2 page-pool table, P3 publish+mirror, P4 admit-zero pair
+import) is in `evidence/team-push/I/report.md` Â§8. The P4 component was implemented and measured (`menus-r89`): 8
+pair-resolved textures, **0 admitted** - the eight never reach the zero-head gate (they stop at the backing/queue step
+first), so P2/P3 are required before population exists.
+
+The record-completion writer (`PALMETTO_TITLE_RECORD_COMPLETE=1`) proves the writer itself: one call wrote
+`image+0x78ACB20 = 0x486CC` (watch line), page/movie owners still 0, and the title then died at `game+0x4BCD7` reading
+`0xffffffffffffffff` - the record must be completed by the streamed job, not by a synthetic tick.

@@ -527,8 +527,40 @@ void loading_tick() {
     std::fflush(stderr);
 }
 
+// PALMETTO_TITLE_RECORD_COMPLETE=1: falsifier for the session-3 content gate. The loader completion dword
+// image+0x78ACB20 is only written by 0x5862370(record, &index) after the streaming subscriber gate passes; with the
+// streamed job missing it never runs. Call the writer directly on the media-tick thread once, after the app-state
+// delivery and with the session word past 3, so the record (and the callbacks the loader polls) see a completion tick.
+void record_completion_tick() {
+    static const bool on = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_RECORD_COMPLETE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!on) return;
+    static std::atomic<bool> done{false};
+    if (done.load(std::memory_order_relaxed)) return;
+    void* context = g_pump_context.load(std::memory_order_relaxed);
+    if (!context) return;
+    auto* image = static_cast<unsigned char*>(context) - 0x71B8C78u;
+    std::uint32_t session = 0;
+    std::memcpy(&session, image + 0x98F828Cu, sizeof(session));
+    if (session < 3) return;
+    if (done.exchange(true)) return;
+    auto* record = image + 0x78AC9C8u;
+    int index = 4;
+    using Writer = void (*)(void*, int*);
+    std::fprintf(stderr,
+                 "[rt] appnotify pump: record completion: calling writer 0x5862370(record %p, index %d) with session %u\n",
+                 static_cast<void*>(record), index, session);
+    std::fflush(stderr);
+    reinterpret_cast<Writer>(image + 0x5862370u)(record, &index);
+    std::fprintf(stderr, "[rt] appnotify pump: record completion writer returned\n");
+    std::fflush(stderr);
+}
+
 void pump_tick() {
     loading_tick();
+    record_completion_tick();
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true))
         std::fprintf(stderr, "[rt] appnotify pump: pump_tick entered (switch %u pump %u)\n",

@@ -4369,17 +4369,34 @@ public:
             bool any = false;
             for (std::uint64_t i = 0; i < look && !any; ++i) any = head[i] != 0;
             if (!any) {
-                if (!placed_wait_logged_) {
-                    placed_wait_logged_ = true;
-                    static std::atomic<unsigned> waiting{0};
-                    if (waiting.fetch_add(1, std::memory_order_relaxed) < 32)
+                // PALMETTO_GPU_VIEW_POPULATE: a pair-resolved texture whose pages are still zero is admitted once so
+                // the populate walk has a real population to track; the walk then refreshes when the title (or the
+                // page-mapping publication) fills the pages. Without the switch the content gate is unchanged.
+                static const bool admit_zero_pair_pages = [] {
+                    const char* value = std::getenv("PALMETTO_GPU_VIEW_POPULATE");
+                    return value && *value && value[0] != '0';
+                }();
+                if (admit_zero_pair_pages && placed_source_pages_) {
+                    static std::atomic<unsigned> admitted{0};
+                    if (admitted.fetch_add(1, std::memory_order_relaxed) < 8)
                         std::fprintf(stderr,
-                                     "[rt] d3d12: placed texture import: resource 0x%llx at title VA 0x%llx: the "
-                                     "pages' head is all zero, waiting for the texture-computer fill\n",
+                                     "[rt] d3d12: placed texture import: resource 0x%llx at paired VA 0x%llx: head is "
+                                     "all zero but PALMETTO_GPU_VIEW_POPULATE admits it once for tracking\n",
                                      static_cast<unsigned long long>(id()),
                                      static_cast<unsigned long long>(placed_pages_));
+                } else {
+                    if (!placed_wait_logged_) {
+                        placed_wait_logged_ = true;
+                        static std::atomic<unsigned> waiting{0};
+                        if (waiting.fetch_add(1, std::memory_order_relaxed) < 32)
+                            std::fprintf(stderr,
+                                         "[rt] d3d12: placed texture import: resource 0x%llx at title VA 0x%llx: the "
+                                         "pages' head is all zero, waiting for the texture-computer fill\n",
+                                         static_cast<unsigned long long>(id()),
+                                         static_cast<unsigned long long>(placed_pages_));
+                    }
+                    return true;
                 }
-                return true;
             }
         }
         // cpu_copy's pack takes a tightly row-major source: row pitch = one row of texels, slice pitch = one slice.

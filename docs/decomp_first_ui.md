@@ -2367,7 +2367,6 @@ Expected lines (values are pointers/times, not game data):
     [rt] title subscriber start: armed after the media-tick app-state delivery: loading word image+0x7453ed0 >= 2 and session word image+0x98f828c >= 3 dispatch each queued loading subscriber start once (manager image+0x7455f40, container +0x9fc30)
     [rt] appnotify trampoline: image+0x24846d0 patched (19 bytes -> trampoline ..., pump_tick ...)
     ...
-    [rt] title subscriber start: loading 2 session 1: waiting for the app-state-delivery witness (session >= 3)
     [rt] title subscriber start: loading 2 session 3, manager image+0x7455f40 lists 0 loading operation(s) but no queued subscriber start; waiting
     [rt] title subscriber start: dispatched entry <entry> subscriber <subscriber> vtable <game+0x61b2790> start image+0x2355dd0 flag 0x..; the start resets image+0x78ac9c8 and submits the stream job
     [rt] title subscriber start: one-shot dispatch finished: 1 queued start(s) from manager <image+0x7455f40> container <image+0x7555b70> (total 1 call(s))

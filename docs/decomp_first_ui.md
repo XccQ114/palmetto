@@ -2150,3 +2150,22 @@ A control arm (section 20.21's survival base plus `PALMETTO_FRAME_DUMP_CONTROL=1
 `body-present-pass` (`keys 0x1/0x1`) at 88.1 s with the loop continuing to 1,323 presents at 122 s, so a full present
 pass no longer kills the loop - the display stays black because the compose pass's own colour path consumes zero
 constants/empty sampled content.
+
+### 20.23 First-run input and placed-resource page backing: both measured, neither is the render
+
+- **Input is not the gate** (`menus-r64`/`r65`): `PALMETTO_FIRST_RUN_SCRIPT=21.85` and `=24.0` arm the fixed
+  A/Menu/A/Menu schedule (250 ms held, 500 ms interval). `PALMETTO_INPUT_TRACE=1` shows the title reads
+  `GetGamepadState` while the scripted A/Menu presses are held (`scripted press #1..#4`, details `0x4`/`0x1`), but the
+  page owners stay 0 hits, no state change leads to a page request, and every capture stays mean RGB 0/0/0. The r65 boot
+  reached init 3 / session 3 at 52 s and presented 3,410 frames by 122 s (keys 0/0, gate 0xEA) with the script accepted
+  - input alone does not start the UI/menu flow.
+- **Placed resources are not backed by title pages** (`menus-r66`): with `PALMETTO_TEXTURE_IMPORT=1` and
+  `PALMETTO_XG_LAYOUT=linear` the placed buffer import still answers `E_NOTIMPL` (`0x80004001`) and every placed texture
+  logs "is an ordinary committed texture, not the title's pages" / "the committed stand-in is not backed by the title's
+  pages" - the 1x1 arrays, the 3840x2160 format-65 target, the 2048x2048 format-87 atlases and the 1280x720 formats all
+  become committed stand-ins. The 4K readbacks stay zero and captures stay black.
+  This is the concrete content gap: the title writes its content into memory our placements do not map (its own
+  `ReadFile` into uncommitted title memory covers 271 MB), so neither the streamed pages nor the UI atlases are visible
+  to a sampled image. The peer ports resolve exactly this by making a console GPU address the texture's identity and
+  filling the desktop texture from the title's bytes (section 20.22's slot-70 design); that page-backed placement
+  import is the next implementation, not another probe.

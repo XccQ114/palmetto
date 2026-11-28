@@ -1775,6 +1775,29 @@ inline std::uint64_t pipeline_hold_budget_ms() {
     void untrack_placed_refresh(Resource* resource);
     // The per-submission walk (defined after Resource: it calls the resource's own refresh). A no-op with the switch off.
     void refresh_placed_textures();
+    // PALMETTO_GPU_VIEW_POPULATE (docs/peer_port_movie.md section 18): the population half of the GPU-view pairing. A
+    // placed texture whose import resolved its console VA through the pair is tracked here; the walk re-copies
+    // subresource 0 when the cheap head hash or the shim's page-write hook says its paired pages changed, bounded per
+    // submission (GpuViewPopulateBudget). Bounded holds like the plane-refresh list: at most 16 textures and 128 MiB of
+    // subresources, one shim reference each for the process's lifetime. With the switch unset the list is never filled,
+    // the dirty hooks are never called and the walk is not entered.
+    std::mutex placed_populate_mutex;
+    std::vector<Resource*> placed_populate;
+    std::uint64_t placed_populate_bytes = 0;
+    std::size_t placed_populate_next = 0;
+    rt::xmem::GpuViewPopulateCounters placed_populate_counters;
+    std::uint64_t placed_populate_walks = 0;
+    // The switch: xmem.cpp parses it and logs the arm line; the hook is null in a binary that links no xmem, which makes
+    // the plan the default (off) there too.
+    rt::xmem::GpuViewPopulatePlan gpu_view_populate_plan() {
+        static const rt::xmem::GpuViewPopulatePlan plan = [] {
+            if (!rt::xmem::gpu_view_populate) return rt::xmem::GpuViewPopulatePlan{};
+            return rt::xmem::gpu_view_populate();
+        }();
+        return plan;
+    }
+    void untrack_placed_populate(Resource* resource);
+    void populate_placed_textures(const rt::xmem::GpuViewPopulatePlan& plan);
 
     // Diagnostic (docs/frame_capture.md, the colour path): the resources the title placed through its console creation path,
     // by the title VA they were placed at, so a T# descriptor a shader fetches itself (out of a published block, not a
@@ -3075,9 +3098,21 @@ inline std::uint64_t pipeline_hold_budget_ms() {
         return true;
     }
 
-    // Diagnostic (docs/frame_capture.md, the colour path): bind layer images for the T#s a shader fetches itself out of
-    // its published matrix block (PALMETTO_TEXTURE_BIND_FETCHED); defined after class Resource.
-    void bind_fetched_textures(std::uint64_t table_title_va);
+    // Diagnostic (docs/frame_capture.md, the colour path and section 10): bind layer images for the T#s a shader fetches
+    // itself out of its published matrix block (PALMETTO_TEXTURE_BIND_FETCHED) and, with PALMETTO_SAMPLED_CONTENT, build
+    // a committed layer image from the title's host-readable pages for a fetched T# with no created resource. A non-null
+    // `report` receives one bounded entry per fetched T# (PALMETTO_SAMPLED_CONTENT_LOG). Defined after class Resource.
+    void bind_fetched_textures(std::uint64_t table_title_va, palmetto::SampledContentReport* report);
+    // PALMETTO_SAMPLED_CONTENT (docs/frame_capture.md section 10): build and bind a committed layer image from the
+    // title's pages at the T#'s console address, once per address (bounded cache). False with the refusal in `why`;
+    // `cached` says an earlier draw already bound this address. Defined next to bind_fetched_textures, after Resource.
+    bool bind_sampled_content(const palmetto::gfx10::ImageWords& words, const palmetto::gfx10::Image& image,
+                              std::uint64_t& bytes, bool& cached, const char*& why);
+    // The host-readable pages behind that address, tightly packed row-major: the GPU-view pair's CPU reservation first,
+    // then an arena stand-in, then committed title memory. `unreadable` counts zero-filled bytes; false when no page of
+    // the range is readable (the caller then keeps the null binding).
+    bool read_sampled_content_pages(std::uint64_t va, std::uint8_t* out, std::uint64_t bytes, std::uint32_t row_bytes,
+                                    std::uint32_t rows, std::uint64_t& unreadable, const char*& why);
     // Diagnostic (docs/vertex_path.md): read bytes at a device address a translated shader builds itself (heap_base + a
     // value from its push constants), through the arena's host mapping. Reads only, and never copies into the arena.
     // This runs from the replay's prepare, i.e. inside execute()'s shared resource lock, so it must take no lock of the
@@ -4023,6 +4058,43 @@ void DeviceState::sync_console_heaps() {
     }
 }
 
+// The first imported title-placed subresource's content (docs/peer_port_movie.md section 18.2): mean/min/max of the byte
+// values over the first 128x128 copy units (texels, or 4x4 blocks for a compressed format) and the count of units with a
+// non-zero byte. Bounded (one line, once per process) and read-only, so an arm can say whether the bytes a pair resolved
+// are content or an all-zero page. File scope: the Region shape belongs to Resource, and a parameter type must name a
+// declared type.
+inline void log_imported_subresource_content(DXGI_FORMAT format, std::uint32_t units_x, std::uint32_t units_y,
+                                             std::uint64_t row_bytes, std::uint32_t unit_bytes,
+                                             const std::uint8_t* pages) {
+    if (!pages || !units_x || !units_y || !row_bytes || !unit_bytes) return;
+    const std::uint32_t sample_x = std::min<std::uint32_t>(units_x, 128);
+    const std::uint32_t sample_y = std::min<std::uint32_t>(units_y, 128);
+    std::uint64_t sum = 0, non_black = 0, units = 0;
+    std::uint32_t low = 0xff, high = 0;
+    for (std::uint32_t y = 0; y < sample_y; ++y) {
+        const std::uint8_t* row = pages + std::uint64_t(y) * row_bytes;
+        for (std::uint32_t x = 0; x < sample_x; ++x) {
+            const std::uint8_t* unit = row + std::uint64_t(x) * unit_bytes;
+            bool any = false;
+            for (std::uint32_t b = 0; b < unit_bytes; ++b) {
+                const std::uint32_t value = unit[b];
+                sum += value;
+                low = (std::min)(low, value);
+                high = (std::max)(high, value);
+                any = any || value != 0;
+            }
+            if (any) ++non_black;
+            ++units;
+        }
+    }
+    const double mean = units ? double(sum) / double(units * unit_bytes) : 0.0;
+    std::fprintf(stderr,
+                 "[rt] d3d12: placed texture import: first imported subresource %ux%u copy units (format %u, %u byte(s) a "
+                 "unit, sample %ux%u): mean %.1f, min %u, max %u, non-black %llu/%llu\n",
+                 units_x, units_y, static_cast<unsigned>(format), unit_bytes, sample_x, sample_y, mean, low, high,
+                 static_cast<unsigned long long>(non_black), static_cast<unsigned long long>(units));
+}
+
 class Resource final
     : public Child<Resource, ID3D12ResourceStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable, ID3D12Resource> {
 public:
@@ -4181,18 +4253,27 @@ public:
         // texture computer never writes; importing those would put uninitialised memory into an image the frame
         // renders into, so they are skipped and logged. Diagnostic (docs/texture_source.md): PALMETTO_TEXTURE_IMPORT_MAX
         // lifts the cap for one measurement, loudly; the default and the default path are unchanged.
-        static const std::uint64_t placed_import_cap = [] {
+        // docs/peer_port_movie.md section 18: with the population walk on, the cap default is the placed population's
+        // 64 MiB (gpu_view_populate_import_cap: a 4K R8 subresource is 8,294,400 B and a 4K RGBA8 one 33,177,600 B),
+        // because the pair is what those textures' imports resolve through; PALMETTO_TEXTURE_IMPORT_MAX still
+        // overrides either default and the pre-port 16 MiB is unchanged with the walk off.
+        static const std::uint64_t import_max_override = [] {
             const char* value = std::getenv("PALMETTO_TEXTURE_IMPORT_MAX");
-            return value && *value ? std::strtoull(value, nullptr, 0) : std::uint64_t(16) * 1024 * 1024;
+            return value && *value ? std::strtoull(value, nullptr, 0) : std::uint64_t(0);
         }();
-        if (const char* override_value = std::getenv("PALMETTO_TEXTURE_IMPORT_MAX");
-            override_value && *override_value) {
+        const rt::xmem::GpuViewPopulatePlan populate_plan = device_.gpu_view_populate_plan();
+        const std::uint64_t placed_import_cap =
+            import_max_override != 0
+                ? import_max_override
+                : (populate_plan.enabled() ? rt::xmem::gpu_view_populate_import_cap : std::uint64_t(16) * 1024 * 1024);
+        if (import_max_override != 0) {
             static std::atomic<unsigned> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 1)
                 std::fprintf(stderr,
                              "[rt] d3d12: placed texture import: size cap overridden to %llu B by "
-                             "PALMETTO_TEXTURE_IMPORT_MAX (default %u B)\n",
-                             static_cast<unsigned long long>(placed_import_cap), 16u * 1024u * 1024u);
+                             "PALMETTO_TEXTURE_IMPORT_MAX (default %u B%s)\n",
+                             static_cast<unsigned long long>(placed_import_cap), 16u * 1024u * 1024u,
+                             populate_plan.enabled() ? "; 67108864 B while PALMETTO_GPU_VIEW_POPULATE is on" : "");
         }
         const std::uint32_t subresources = binding_.mip_levels * binding_.array_layers;
         if (!subresources) {
@@ -4326,6 +4407,21 @@ public:
             return false;
         }
         placed_imported_ = true;
+        // PALMETTO_GPU_VIEW_POPULATE (docs/peer_port_movie.md section 18): an import that resolved through the pair is
+        // the population the walk keeps current. Record the cheap head hash of exactly the bytes just copied, and (once
+        // per process) say what the first imported subresource holds - the line an arm reads to prove content.
+        if (populate_plan.enabled() && placed_source_pages_) {
+            placed_pair_imported_ = true;
+            const std::size_t look = static_cast<std::size_t>(std::min<std::uint64_t>(populate_plan.head_bytes, sub_bytes));
+            const auto* imported = static_cast<const std::uint8_t*>(pages);
+            placed_head_hash_ = rt::xmem::gpu_view_head_hash(imported, look);
+            placed_head_valid_ = true;
+            static std::atomic<unsigned> content_logged{0};
+            if (content_logged.fetch_add(1, std::memory_order_relaxed) < 1)
+                log_imported_subresource_content(
+                    desc_.Format, (r.box.right - r.box.left + r.block.block - 1) / r.block.block, r.rows, r.row_bytes,
+                    r.block.bytes, imported);
+        }
         if (refreshable) {
             placed_row_bytes_ = static_cast<std::uint32_t>(r.row_bytes);
             placed_rows_ = r.rows;
@@ -4448,6 +4544,89 @@ public:
         result.outcome = RefreshOutcome::changed;
         return result;
     }
+
+    // ---- the population half of the GPU-view pairing (docs/peer_port_movie.md section 18) ------------------------
+    // The import above copies subresource 0 once and never again; a title that fills the paired pages afterwards (the
+    // deferred 4K fill, the streamed frame) keeps the frame the import took. These are the walk's per-resource pieces:
+    // the cheap head hash the import recorded, the page-write hook's span, and one bounded re-copy.
+    bool placed_pair_imported() const { return placed_pair_imported_; }
+    bool placed_dirty_armed() const { return placed_dirty_armed_; }
+    void set_placed_dirty_armed(bool armed) { placed_dirty_armed_ = armed; }
+    // The subresource bytes a re-copy moves: the imported subresource's tightly packed footprint, 0 when this resource
+    // is outside the population (not imported through a pair, or no single-slice subresource to compare).
+    std::uint64_t placed_populate_bytes() const {
+        if (!placed_pair_imported_ || !image_ || !placed_source_pages_) return 0;
+        Region r{};
+        if (!region(0, nullptr, r) || !r.rows || !r.slices || !r.row_bytes) return 0;
+        return r.row_bytes * r.rows * r.slices;
+    }
+    // Forgets the shim's armed span: the resource leaves the walk. Called outside the device's list lock.
+    void drop_placed_dirty_arm() {
+        if (!placed_dirty_armed_) return;
+        placed_dirty_armed_ = false;
+        if (rt::xmem::gpu_view_dirty_forget) rt::xmem::gpu_view_dirty_forget(placed_source_pages_);
+    }
+    enum class PopulateOutcome : std::uint8_t {
+        unchanged = 0,   // the head hash matched and no page-write mark: the image is current
+        changed = 1,     // subresource 0 was re-copied from the paired CPU reservation
+        unreadable = 2,  // the pages are not readable now: left as they were, retried next submission
+        failed = 3,      // the shape changed or the copy refused: the resource leaves the walk
+    };
+    struct PopulateResult {
+        PopulateOutcome outcome = PopulateOutcome::failed;
+        std::uint64_t bytes = 0;
+        bool dirty = false;  // the shim's page-write hook marked this span (not just the head hash)
+    };
+    // One submission's population step for one placed texture. Reads the title's CPU reservation (never writes it),
+    // writes only the stand-in image. The page-write hook's verdict goes first - it names a delivery this walk cannot
+    // see from the head bytes - and the cheap head hash second. The copy is the whole subresource: the population's
+    // changes are not row-narrowable without a shadow (docs/peer_port_movie.md section 18.5 states the limit).
+    PopulateResult populate_placed_pair(const rt::xmem::GpuViewPopulatePlan& plan) {
+        PopulateResult result;
+        const std::uint64_t read_address = placed_source_pages_;
+        if (!placed_pair_imported_ || !image_ || !read_address) return result;
+        Region r{};
+        if (!region(0, nullptr, r) || !r.rows || !r.slices || !r.row_bytes) return result;
+        const std::uint64_t sub_bytes = r.row_bytes * r.rows * r.slices;
+        if (!sub_bytes || sub_bytes != placed_populate_bytes()) return result;
+        for (std::uint64_t at = read_address; at < read_address + sub_bytes;) {
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), &info, sizeof(info)) !=
+                sizeof(info)) {
+                result.outcome = PopulateOutcome::unreadable;
+                return result;
+            }
+            if (info.State != MEM_COMMIT || (info.Protect & PAGE_NOACCESS) != 0 || !info.RegionSize) {
+                result.outcome = PopulateOutcome::unreadable;
+                return result;
+            }
+            at = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+        }
+        const auto* pages = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(read_address));
+        // The page-write hook first: a write the shim delivered into this span is a change the head hash cannot see.
+        const bool dirty = rt::xmem::gpu_view_dirty_take && rt::xmem::gpu_view_dirty_take(read_address);
+        const std::size_t look = static_cast<std::size_t>(std::min<std::uint64_t>(plan.head_bytes, sub_bytes));
+        const std::uint64_t head = rt::xmem::gpu_view_head_hash(pages, look);
+        if (!dirty && placed_head_valid_ && head == placed_head_hash_) {
+            result.outcome = PopulateOutcome::unchanged;
+            return result;
+        }
+        if (FAILED(cpu_copy(true, 0, nullptr, const_cast<std::uint8_t*>(pages), static_cast<UINT>(r.row_bytes),
+                            static_cast<UINT>(r.row_bytes * r.rows), true))) {
+            // Put the verdict back: the walk could not spend it this submission, and the next must still see it.
+            if (dirty && rt::xmem::gpu_view_dirty_mark) rt::xmem::gpu_view_dirty_mark(read_address);
+            result.outcome = PopulateOutcome::failed;
+            return result;
+        }
+        placed_head_hash_ = head;
+        placed_head_valid_ = true;
+        result.outcome = PopulateOutcome::changed;
+        result.bytes = sub_bytes;
+        result.dirty = dirty;
+        return result;
+    }
+
+
 
     // Default-heap buffers are ranges of the GPU address arena: console VA = offset, zeroed through the arena's host
     // mapping. Upload and readback buffers keep their own host memory; with buffer device addresses their console
@@ -5384,17 +5563,27 @@ private:
     std::uint32_t placed_rows_ = 0;
     bool placed_watch_armed_ = false;
     bool placed_refresh_tracking_ = false;
+    // The population half (docs/peer_port_movie.md section 18, PALMETTO_GPU_VIEW_POPULATE): an import that resolved the
+    // console VA through the pair keeps the cheap head hash of the bytes it copied, so a later submission can tell a
+    // changed head without a shadow; the page-write hook's span is armed on the same source when the shim is present.
+    bool placed_pair_imported_ = false;
+    bool placed_head_valid_ = false;
+    std::uint64_t placed_head_hash_ = 0;
+    bool placed_dirty_armed_ = false;
+    bool placed_populate_tracking_ = false;
 };
 
 // Drains the title-placed textures whose pages are ready to import. Called by the queue before it records a
 // submission (VulkanQueue::execute_now -> VulkanContext::import_placed_textures), so the image the replay samples
 // already holds the title's bytes. Each entry holds a reference from the device shim.
-    // Diagnostic (docs/frame_capture.md, the colour path): the compose pass's pixel shader fetches T# descriptors itself
-    // out of the published matrix block (the s8 table's slot 0 is a V# over that block) instead of from a table slot. Scan
-    // the block for decodable T#s and give each one a layer image from the title-placed resource its address names, so the
-    // shader's sampled lookup finds it. Opt-in (PALMETTO_TEXTURE_BIND_FETCHED); bounded, logged, and only adds set-0
-    // registrations.
-void DeviceState::bind_fetched_textures(std::uint64_t table_title_va) {
+    // Diagnostic (docs/frame_capture.md, the colour path and section 10): the compose pass's pixel shader fetches T#
+    // descriptors itself out of the published matrix block (the s8 table's slot 0 is a V# over that block) instead of from
+    // a table slot. Scan the block for decodable T#s and give each one a layer image from the title-placed resource its
+    // address names, so the shader's sampled lookup finds it (PALMETTO_TEXTURE_BIND_FETCHED); a T# with no created
+    // resource gets a layer image built from the title's host-readable pages when PALMETTO_SAMPLED_CONTENT is on. Bounded,
+    // logged, and only adds set-0 registrations.
+void DeviceState::bind_fetched_textures(std::uint64_t table_title_va, palmetto::SampledContentReport* report) {
+        if (report) *report = {};
         if (!context || !arena.mapped || !table_title_va) return;
         std::uint64_t mirror = 0, available = 0;
         if (!context->console_va_span(table_title_va, palmetto::ConsoleVaKind::descriptors, mirror, available)) return;
@@ -5408,13 +5597,19 @@ void DeviceState::bind_fetched_textures(std::uint64_t table_title_va) {
         const std::uint64_t want = std::min<std::uint64_t>(declared, 16384);
         if (!want || matrix.address >= arena.size || want > arena.size - matrix.address) return;
         const auto* bytes = arena.mapped + matrix.address;
+        if (report) {
+            report->block_va = matrix.address;
+            report->block_bytes = declared;
+            for (unsigned w = 0; w < 4; ++w) report->matrix_words[w] = slot0[w];
+        }
         // The published block is handed to the shader once per frame and the table address repeats: scan a given matrix
-        // block once, not once per draw.
+        // block once, not once per draw. A report request (PALMETTO_SAMPLED_CONTENT_LOG) rescans, because the report is
+        // the armed draw's answer and what is actually built again is decided by the fallback's per-address cache.
         {
             static std::mutex scanned_mutex;
             static std::unordered_set<std::uint64_t> scanned;
             std::lock_guard scan_lock(scanned_mutex);
-            if (!scanned.insert(matrix.address).second) return;
+            if (!scanned.insert(matrix.address).second && !report) return;
             if (scanned.size() > 4096) scanned.clear();
         }
         unsigned bound = 0;
@@ -5426,6 +5621,17 @@ void DeviceState::bind_fetched_textures(std::uint64_t table_title_va) {
             palmetto::gfx10::Image image{};
             if (!palmetto::gfx10::is_image(image_words) || !palmetto::gfx10::decode(image_words, image)) continue;
             if (!image.address) continue;
+            // The report entry is filled before the branch, so a created resource and a fallback refusal are both visible
+            // to the replay's per-draw log under the same shape.
+            palmetto::SampledContentBind* entry = nullptr;
+            if (report && report->count < palmetto::max_sampled_content_report) {
+                entry = &report->entry[report->count++];
+                entry->slot = std::uint32_t(at);
+                entry->title_va = image.address;
+                entry->format = image.format;
+                entry->width = image.width;
+                entry->height = image.height;
+            }
             Resource* placed = nullptr;
             {
                 std::lock_guard resources_lock(placed_resources_mutex);
@@ -5471,16 +5677,44 @@ void DeviceState::bind_fetched_textures(std::uint64_t table_title_va) {
                                      image.height);
                     }
                 }
+                // PALMETTO_SAMPLED_CONTENT (docs/frame_capture.md section 10): the fallback for exactly this case - no
+                // created resource - builds a layer image from the title's host-readable pages at the T# address. The
+                // page read and the build are inside the binder so the scan-once rule and the cache stay one path.
+                if (palmetto::frame_dump::sampled_content_enabled()) {
+                    bool cached = false;
+                    const char* why = "";
+                    std::uint64_t content_bytes = 0;
+                    const bool built = bind_sampled_content(image_words, image, content_bytes, cached, why);
+                    if (entry) {
+                        entry->bytes = content_bytes;
+                        entry->bound = built;
+                        entry->cached = cached;
+                        entry->why = built ? "" : why;
+                    }
+                } else if (entry) {
+                    entry->why = "PALMETTO_SAMPLED_CONTENT is off";
+                }
                 continue;
             }
             std::lock_guard lock(descriptor_mutex);
-            if (image_entries.find(palmetto::make_tsharp_key(image_words.data())) != image_entries.end()) continue;
+            if (image_entries.find(palmetto::make_tsharp_key(image_words.data())) != image_entries.end()) {
+                if (entry) {
+                    entry->created_resource = true;
+                    entry->bound = true;
+                    entry->why = "set 0 already held this T#";
+                }
+                continue;
+            }
             if (!placed->image()) continue;
             if (!bind_image(image_words, image, placed->image(), placed->format(), placed->aspects(), false, false,
                             placed->uint_backed(), placed->id(), placed->placed_read_pages(),
                             placed->placed_subresource_bytes()))
                 continue;
             ++bound;
+            if (entry) {
+                entry->created_resource = true;
+                entry->bound = true;
+            }
             static std::atomic<unsigned> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
                 std::fprintf(stderr,
@@ -5492,6 +5726,298 @@ void DeviceState::bind_fetched_textures(std::uint64_t table_title_va) {
         }
     }
 
+// PALMETTO_SAMPLED_CONTENT (docs/frame_capture.md section 10): build a committed layer image from the title's
+// host-readable pages behind a fetched T# that has no created resource, and bind it in set 0. The pages are read
+// tightly packed row-major (the console subresource order the measured 4K T# and the small atlases use) and uploaded
+// with VK_EXT_host_image_copy, so the bind needs no queue submission while the replay is preparing one. The bounded
+// cache holds one image per console address: the same T# repeats every frame, and a second image for one address would
+// shadow the first. Bounded to eight addresses / 96 MiB by the pure cache_refusal rule.
+bool DeviceState::bind_sampled_content(const palmetto::gfx10::ImageWords& words, const palmetto::gfx10::Image& image,
+                                       std::uint64_t& bytes, bool& cached, const char*& why) {
+    bytes = 0;
+    cached = false;
+    why = "";
+    if (!context || !arena.mapped || !bindless) {
+        why = "no device context or set 0";
+        return false;
+    }
+    palmetto::sampled_content::ImageRequest request{};
+    request.address = image.address;
+    request.format = image.format;
+    request.width = image.width;
+    request.height = image.height;
+    request.image_type = static_cast<std::uint32_t>(image.type);
+    request.first_mip = image.first_mip;
+    request.mip_count = image.mip_count;
+    request.first_layer = image.first_layer;
+    request.layer_count = image.layer_count;
+    request.samples = image.samples;
+    const palmetto::sampled_content::Plan plan = palmetto::sampled_content::plan_image(request);
+    struct CacheEntry {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        std::uint32_t format = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint64_t bytes = 0;
+    };
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::uint64_t, CacheEntry> cache;
+    static std::unordered_set<std::uint64_t> refused;
+    static std::uint64_t cache_bytes = 0;
+    static std::atomic<unsigned> refusals{0};
+    static std::atomic<unsigned> built_logs{0};
+    static std::unordered_map<std::uint64_t, unsigned> transient_attempts;
+    const auto note_refusal = [&](const char* reason) {
+        if (refusals.fetch_add(1, std::memory_order_relaxed) < 16)
+            std::fprintf(stderr,
+                         "[rt] d3d12: sampled content: title VA 0x%llx format %u %ux%u not built: %s\n",
+                         static_cast<unsigned long long>(image.address), image.format, image.width, image.height,
+                         reason);
+    };
+    // A page that is unreadable or still all zero is retried on later armed draws (the title may fill it), but only a
+    // bounded number of times: an address the title never produces must not cost a 33 MiB read on every long-boot draw.
+    const auto transient_refusal = [&](const char* reason) {
+        note_refusal(reason);
+        why = reason;
+        unsigned& attempts = transient_attempts[image.address];
+        if (++attempts >= 8) {
+            refused.insert(image.address);
+            note_refusal("the retry bound (8 attempts) is spent; this address keeps the null binding");
+        }
+        return false;
+    };
+    std::lock_guard cache_lock(cache_mutex);
+    if (const auto found = cache.find(image.address); found != cache.end()) {
+        bytes = found->second.bytes;
+        if (found->second.format != image.format || found->second.width != image.width ||
+            found->second.height != image.height) {
+            why = "a different T# for this console address is already bound; the cache holds one image per address";
+            note_refusal(why);
+            return false;
+        }
+        cached = true;
+        return true;
+    }
+    if (refused.count(image.address)) {
+        why = "this address was refused earlier this boot";
+        return false;
+    }
+    if (!plan.bindable) {
+        why = plan.why;
+        note_refusal(why);
+        refused.insert(image.address);
+        return false;
+    }
+    bytes = plan.bytes;
+    const palmetto::sampled_content::CacheBudget budget{};
+    if (const char* refusal = palmetto::sampled_content::cache_refusal(
+            static_cast<std::uint32_t>(cache.size()), cache_bytes, plan.bytes, budget)) {
+        why = refusal;
+        note_refusal(why);
+        refused.insert(image.address);  // no eviction: the budget cannot free later, so do not retry
+        return false;
+    }
+    // The pages. A 4K RGBA8 subresource is 33 MiB, read once per address; `unreadable` names pages with nothing
+    // committed, which are zero-filled (the title has not touched them yet).
+    std::vector<std::uint8_t> pages(static_cast<std::size_t>(plan.bytes));
+    std::uint64_t unreadable = 0;
+    const char* read_why = "";
+    if (!read_sampled_content_pages(image.address, pages.data(), plan.bytes,
+                                    static_cast<std::uint32_t>(plan.row_bytes), image.height, unreadable, read_why)) {
+        return transient_refusal(read_why);
+    }
+    const palmetto::sampled_content::Stats stats = palmetto::sampled_content::sample_bytes(
+        pages.data(), plan.bytes, plan.row_bytes, image.width, image.height, plan.bytes_per_texel);
+    // Content gate, the placed-texture import's rule: pages that read all zero have nothing to sample yet, so the
+    // address is retried on a later armed draw instead of pinning a black image for the rest of the boot.
+    if (!stats.non_black) {
+        return transient_refusal("the title pages at this address are all zero (nothing to sample yet)");
+    }
+    const VkFormat vk_format = palmetto::gfx10::vulkan_format(image.format);
+    if (vk_format == VK_FORMAT_UNDEFINED) {
+        why = "the T# format has no Vulkan format to create the image with";
+        note_refusal(why);
+        refused.insert(image.address);
+        return false;
+    }
+    if (!copy_memory_to_image || !transition_image_layout || !host_transfer_format(vk_format)) {
+        why = "VK_EXT_host_image_copy does not take this format on this device; the T# keeps the null binding";
+        note_refusal(why);
+        refused.insert(image.address);
+        return false;
+    }
+    // A committed image, then the host transition + copy: no queue submission happens inside the replay's prepare.
+    auto& vk = context->vk;
+    VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    create.imageType = VK_IMAGE_TYPE_2D;
+    create.format = vk_format;
+    create.extent = {image.width, image.height, 1};
+    create.mipLevels = 1;
+    create.arrayLayers = 1;
+    create.samples = VK_SAMPLE_COUNT_1_BIT;
+    create.tiling = VK_IMAGE_TILING_OPTIMAL;
+    create.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+    create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    create.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage vk_image = VK_NULL_HANDLE;
+    VkDeviceMemory image_memory = VK_NULL_HANDLE;
+    const auto discard = [&] {
+        if (image_memory) vk.vkFreeMemory(info.device, image_memory, nullptr);
+        if (vk_image) vk.vkDestroyImage(info.device, vk_image, nullptr);
+        image_memory = VK_NULL_HANDLE;
+        vk_image = VK_NULL_HANDLE;
+    };
+    if (vk.vkCreateImage(info.device, &create, nullptr, &vk_image) != VK_SUCCESS) {
+        why = "vkCreateImage refused the fallback image";
+        note_refusal(why);
+        refused.insert(image.address);
+        return false;
+    }
+    VkMemoryRequirements requirements{};
+    vk.vkGetImageMemoryRequirements(info.device, vk_image, &requirements);
+    image_memory = allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    if (!image_memory || vk.vkBindImageMemory(info.device, vk_image, image_memory, 0) != VK_SUCCESS) {
+        why = "no device-local memory for the fallback image";
+        note_refusal(why);
+        discard();
+        refused.insert(image.address);
+        return false;
+    }
+    VkHostImageLayoutTransitionInfoEXT transition{VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT};
+    transition.image = vk_image;
+    transition.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    transition.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (transition_image_layout(info.device, 1, &transition) != VK_SUCCESS) {
+        why = "the host image layout transition failed";
+        note_refusal(why);
+        discard();
+        refused.insert(image.address);
+        return false;
+    }
+    VkMemoryToImageCopyEXT copy{VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT};
+    copy.pHostPointer = pages.data();
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset = {0, 0, 0};
+    copy.imageExtent = {image.width, image.height, 1};
+    VkCopyMemoryToImageInfoEXT copy_info{VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT};
+    copy_info.dstImage = vk_image;
+    copy_info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    copy_info.regionCount = 1;
+    copy_info.pRegions = &copy;
+    if (copy_memory_to_image(info.device, &copy_info) != VK_SUCCESS) {
+        why = "the host image copy failed";
+        note_refusal(why);
+        discard();
+        refused.insert(image.address);
+        return false;
+    }
+    // Set 0: the same bind_image path a created resource takes, so the shader's T# hash resolves to this image.
+    if (!bind_image(words, image, vk_image, vk_format, VK_IMAGE_ASPECT_COLOR_BIT, false, false, VK_FORMAT_UNDEFINED, 0,
+                    image.address, plan.bytes)) {
+        why = "bind_image refused the fallback image in set 0";
+        note_refusal(why);
+        discard();
+        refused.insert(image.address);
+        return false;
+    }
+    CacheEntry entry{};
+    entry.image = vk_image;
+    entry.memory = image_memory;
+    entry.format = image.format;
+    entry.width = image.width;
+    entry.height = image.height;
+    entry.bytes = plan.bytes;
+    cache.emplace(image.address, entry);
+    cache_bytes += plan.bytes;
+    if (built_logs.fetch_add(1, std::memory_order_relaxed) < 16)
+        std::fprintf(stderr,
+                     "[rt] d3d12: sampled content bind: title VA 0x%llx format %u %ux%u: %llu B (%llu B/row, %llu B unreadable); 128x128 window mean %llu %llu %llu %llu, min %u %u %u %u, max %u %u %u %u, non-black %llu/%llu\n",
+                     static_cast<unsigned long long>(image.address), image.format, image.width, image.height,
+                     static_cast<unsigned long long>(plan.bytes), static_cast<unsigned long long>(plan.row_bytes),
+                     static_cast<unsigned long long>(unreadable),
+                     static_cast<unsigned long long>(stats.mean[0]), static_cast<unsigned long long>(stats.mean[1]),
+                     static_cast<unsigned long long>(stats.mean[2]), static_cast<unsigned long long>(stats.mean[3]),
+                     stats.min[0], stats.min[1], stats.min[2], stats.min[3], stats.max[0], stats.max[1], stats.max[2],
+                     stats.max[3], static_cast<unsigned long long>(stats.non_black),
+                     static_cast<unsigned long long>(stats.total));
+    return true;
+}
+
+// The title's host-readable pages behind one console address, tightly packed row-major (docs/frame_capture.md section
+// 10). Three readers, in the order the measured boot needs them: an arena stand-in for a console range the layer
+// mirrors (console_va_span), the GPU-view pair's CPU reservation for a placed resource the title maps into the window
+// the GPU only sees (rt::xmem::gpu_view_resolve, the same answer the placed-texture import reads through), and finally
+// committed title memory at the address itself. Unreadable pages are zero-filled and counted, never read: a T# whose
+// bytes the title has not produced yet keeps the null binding.
+bool DeviceState::read_sampled_content_pages(std::uint64_t va, std::uint8_t* out, std::uint64_t bytes,
+                                             std::uint32_t row_bytes, std::uint32_t rows,
+                                             std::uint64_t& unreadable, const char*& why) {
+    unreadable = 0;
+    why = "";
+    if (!va || !out || !bytes || !row_bytes || !rows) {
+        why = "the fallback was asked to read an empty range";
+        return false;
+    }
+    std::uint64_t arena_va = 0, available = 0;
+    if (context && arena.mapped && context->console_va_span(va, palmetto::ConsoleVaKind::buffer, arena_va, available) &&
+        arena_va < arena.size) {
+        for (std::uint32_t row = 0; row < rows; ++row) {
+            const std::uint64_t at = arena_va + std::uint64_t(row) * row_bytes;
+            std::uint8_t* to = out + std::uint64_t(row) * row_bytes;
+            if (at + row_bytes <= arena.size && std::uint64_t(row + 1) * row_bytes <= available) {
+                std::memcpy(to, arena.mapped + at, row_bytes);
+            } else {
+                std::memset(to, 0, row_bytes);
+                unreadable += row_bytes;
+            }
+        }
+        if (unreadable >= bytes) {
+            why = "the arena stand-in holds no readable row of the T# pages";
+            return false;
+        }
+        return true;
+    }
+    std::uint64_t source = va;
+    if (rt::xmem::gpu_view_resolve) {
+        std::uint64_t cpu = 0;
+        const rt::xmem::GpuViewResolve answer = rt::xmem::gpu_view_resolve(va, bytes, &cpu);
+        if (answer == rt::xmem::GpuViewResolve::gpu_only) {
+            why = "the console VA is inside a GPU-view reservation with no paired CPU reservation";
+            return false;
+        }
+        if (answer == rt::xmem::GpuViewResolve::paired) source = cpu;
+    }
+    for (std::uint32_t row = 0; row < rows; ++row) {
+        const auto at = static_cast<std::uintptr_t>(source) + std::uintptr_t(row) * row_bytes;
+        std::uint8_t* to = out + std::uint64_t(row) * row_bytes;
+        std::uint64_t done = 0;
+        while (done < row_bytes) {
+            const auto here = static_cast<std::uintptr_t>(at + done);
+            MEMORY_BASIC_INFORMATION region{};
+            if (::VirtualQuery(reinterpret_cast<const void*>(here), &region, sizeof(region)) != sizeof(region) ||
+                region.State != MEM_COMMIT || (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+                break;
+            }
+            const auto region_end = reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize;
+            const std::uint64_t chunk =
+                std::min<std::uint64_t>(row_bytes - done, region_end > here ? region_end - here : 0);
+            if (!chunk) break;
+            std::memcpy(to + done, reinterpret_cast<const void*>(here), static_cast<std::size_t>(chunk));
+            done += chunk;
+        }
+        if (done < row_bytes) {
+            std::memset(to + done, 0, static_cast<std::size_t>(row_bytes - done));
+            unreadable += row_bytes - done;
+        }
+    }
+    if (unreadable >= bytes) {
+        why = "the pages at the T# address are not committed/readable";
+        return false;
+    }
+    return true;
+}
 
 void DeviceState::import_placed_textures() {
     std::vector<Resource*> pending;
@@ -5522,6 +6048,36 @@ void DeviceState::import_placed_textures() {
                 tracked = true;
             }
         }
+        // docs/peer_port_movie.md section 18: a placed texture imported through the pair also joins the population walk
+        // when its switch is on (and the plane-refresh walk above is not already keeping it current - one tracker holds
+        // the pending list's reference, and the shadow compare subsumes the head hash).
+        const rt::xmem::GpuViewPopulatePlan populate = gpu_view_populate_plan();
+        if (!tracked && populate.enabled() && resource->placed_pair_imported()) {
+            const std::uint64_t bytes = resource->placed_populate_bytes();
+            std::lock_guard lock(placed_populate_mutex);
+            constexpr std::uint64_t kPopulateBudget = std::uint64_t(128) << 20;  // the tracked subresources' bytes
+            constexpr std::size_t kMaxPopulate = 16;
+            if (bytes && placed_populate.size() < kMaxPopulate &&
+                placed_populate_bytes + bytes <= kPopulateBudget) {
+                resource->set_placed_dirty_armed(false);
+                if (rt::xmem::gpu_view_dirty_arm) {
+                    const bool armed = rt::xmem::gpu_view_dirty_arm(resource->placed_read_pages(), bytes);
+                    resource->set_placed_dirty_armed(armed);
+                    if (!armed) {
+                        static std::atomic<unsigned> unarmed{0};
+                        if (unarmed.fetch_add(1, std::memory_order_relaxed) < 4)
+                            std::fprintf(stderr,
+                                         "[rt] d3d12: GPU-view populate: resource 0x%llx: the shim refused the "
+                                         "page-write span (the table is full or the range is invalid); this texture "
+                                         "uses the head hash alone\n",
+                                         static_cast<unsigned long long>(resource->id()));
+                    }
+                }
+                placed_populate.push_back(resource);
+                placed_populate_bytes += bytes;
+                tracked = true;
+            }
+        }
         if (!tracked) resource->Release();
     }
     if (!retry.empty()) {
@@ -5532,6 +6088,9 @@ void DeviceState::import_placed_textures() {
     // the pages the title rewrote are in their stand-ins before this submission is recorded. A no-op with the switch
     // off, and with nothing tracked.
     refresh_placed_textures();
+    // docs/peer_port_movie.md section 18: the population walk, after the plane-refresh one (a texture tracked by that
+    // walk is not in this one). A no-op with the switch off.
+    populate_placed_textures(gpu_view_populate_plan());
 }
 
 void DeviceState::untrack_placed_refresh(Resource* resource) {
@@ -5656,6 +6215,113 @@ void DeviceState::refresh_placed_textures() {
     }
 }
 
+
+
+// PALMETTO_GPU_VIEW_POPULATE (docs/peer_port_movie.md section 18): unregisters a placed texture from the population walk
+// and drops its page-write span. The reference the pending list took is released outside the list lock, because the
+// release may destroy the resource and the destructor takes other device locks.
+void DeviceState::untrack_placed_populate(Resource* resource) {
+    bool found = false;
+    {
+        std::lock_guard lock(placed_populate_mutex);
+        const auto at = std::find(placed_populate.begin(), placed_populate.end(), resource);
+        if (at != placed_populate.end()) {
+            placed_populate.erase(at);
+            placed_populate_bytes -= resource->placed_populate_bytes();
+            found = true;
+        }
+    }
+    if (!found) return;
+    resource->drop_placed_dirty_arm();
+    resource->Release();  // the reference the pending list took when it queued the import
+}
+
+// The per-submission population walk (docs/peer_port_movie.md section 18): for every placed texture imported through the
+// pair, ask the page-write hook and the cheap head hash whether its paired pages changed, and re-copy subresource 0 when
+// they did - at most the plan's texture and byte bounds a submission, in round-robin order so a deferred texture is
+// first next time. Runs at the end of the import hook, so the re-copy lands before the submission that can sample the
+// image is recorded. A no-op with the switch off.
+void DeviceState::populate_placed_textures(const rt::xmem::GpuViewPopulatePlan& plan) {
+    if (!plan.enabled()) return;
+    std::vector<Resource*> tracked;
+    {
+        std::lock_guard lock(placed_populate_mutex);
+        tracked = placed_populate;
+    }
+    if (tracked.empty()) return;
+    rt::xmem::GpuViewPopulateBudget budget(plan);
+    std::vector<Resource*> untrack;
+    std::uint64_t walked = 0, hashed = 0, dirty = 0, changed = 0, unchanged = 0, uploaded = 0, upload_bytes = 0,
+                 deferred = 0, unreadable = 0, dropped = 0;
+    const std::size_t count = tracked.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        Resource* const resource = tracked[(placed_populate_next + i) % count];
+        ++walked;
+        const std::uint64_t bytes = resource->placed_populate_bytes();
+        if (!bytes) {  // the shape no longer matches what the import copied: leave the walk
+            ++dropped;
+            untrack.push_back(resource);
+            continue;
+        }
+        if (!budget.take(bytes)) {
+            ++deferred;
+            continue;
+        }
+        ++hashed;
+        const Resource::PopulateResult result = resource->populate_placed_pair(plan);
+        switch (result.outcome) {
+            case Resource::PopulateOutcome::unchanged:
+                ++unchanged;
+                break;
+            case Resource::PopulateOutcome::changed:
+                ++changed;
+                ++uploaded;
+                upload_bytes += result.bytes;
+                if (result.dirty) ++dirty;
+                break;
+            case Resource::PopulateOutcome::unreadable:
+                ++unreadable;
+                break;
+            case Resource::PopulateOutcome::failed:
+                ++dropped;  // the shape changed or the copy refused
+                untrack.push_back(resource);
+                break;
+        }
+    }
+    placed_populate_next = count ? (placed_populate_next + 1) % count : 0;
+    for (Resource* const resource : untrack) untrack_placed_populate(resource);
+    {
+        std::lock_guard lock(placed_populate_mutex);
+        auto& c = placed_populate_counters;
+        ++c.submissions;
+        c.tracked += walked;
+        c.hashed += hashed;
+        c.dirty += dirty;
+        c.changed += changed;
+        c.unchanged += unchanged;
+        c.uploaded += uploaded;
+        c.upload_bytes += upload_bytes;
+        c.deferred += deferred;
+        c.unreadable += unreadable;
+        c.dropped += dropped;
+    }
+    ++placed_populate_walks;
+    if (placed_populate_walks == 1 || placed_populate_walks == 256 || placed_populate_walks % 4096 == 0) {
+        char report[512];
+        rt::xmem::GpuViewPopulateCounters snapshot;
+        {
+            std::lock_guard lock(placed_populate_mutex);
+            snapshot = placed_populate_counters;
+        }
+        rt::xmem::write_gpu_view_populate_report(snapshot, report, sizeof report);
+        char marks[64] = {};
+        if (rt::xmem::gpu_view_dirty_marks)
+            std::snprintf(marks, sizeof marks, " [page-write marks: %llu]",
+                          static_cast<unsigned long long>(rt::xmem::gpu_view_dirty_marks()));
+        std::fprintf(stderr, "[rt] d3d12: %s%s (walk %llu)\n", report, marks,
+                     static_cast<unsigned long long>(placed_populate_walks));
+    }
+}
 
 // PALMETTO_IMAGE_MEM_POOL=1 (docs/streamed_image_backing.md): the blocks small textures share. The block size follows
 // upstream's measured choice, 64 MiB capped at a sixteenth of a device-local heap, so a 4 GB card's 256 MiB BAR window
@@ -9448,7 +10114,9 @@ public:
         // Diagnostic (docs/frame_capture.md, the colour path): bind layer images for the T#s the compose pass fetches
         // itself out of its published matrix block. Opt-in only.
         state_.context->set_fetched_texture_binder(
-            [this](std::uint64_t table_va) { state_.bind_fetched_textures(table_va); });
+            [this](std::uint64_t table_va, palmetto::SampledContentReport* report) {
+                state_.bind_fetched_textures(table_va, report);
+            });
         // A title-placed texture's page import (docs/texture_import.md): the queue calls this before it records a
         // submission, so the image holds the title's bytes before anything samples it.
         state_.context->set_placed_texture_import([this] { state_.import_placed_textures(); });

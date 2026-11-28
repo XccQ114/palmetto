@@ -560,3 +560,138 @@ summary lines as zero. A later, separately cleared arm must reach the slot-70 su
 shape-refused, range-refused, empty, unplaced and unreadable totals; an instrumented compose control must then show a
 rebased matrix V# and readback. A refusal of the measured valid shape/range, acceptance of a range beyond its placement,
 or a present V# that fails the compose control would falsify the intended boundary or downstream mapping.
+
+## 14. The texture-shaped record's address view (`PALMETTO_SLOT70_TEXVIEW=1`, new increment)
+
+Status: implemented in this tree by the R83-A slice (`port/shims/d3d12_xs_device.cpp` and the pure
+`port/src/console_slot70_view.h`); that slice does not build or boot, so nothing below is measured on the changed binary
+yet. This section is the design the code implements, the exact arm, and what remains open.
+
+### 14.1 The measured basis
+
+* The 60 texture-shaped publications of section 6 carry a texture `D3D12_RESOURCE_DESC` (arg1) and a 64-byte record
+  (arg2): a desktop 0x28-byte `D3D12_SHADER_RESOURCE_VIEW_DESC` (the peer layout), the texture's console GPU address at
+  **+0x28**, and a flag at **+0x3C**. This title has only dumped the view description's first words for buffer records
+  (+0x00 = 0x27 R32_TYPELESS, +0x04 = 1 BUFFER), so the code reads the address at +0x28 and the rest for the probe only.
+* The decisive local datum (section 7): the non-zero dword count of the 64 bytes at +0x28 is the extent's texel payload -
+  6/16 and 12/16 for the 6- and 12-slice 1x1 textures, 16/16 for the 256x128 R8 atlas, 16..0/16 for the A8 strips. A
+  pointer to a descriptor or a header would not produce 6 and 12 dwords for 6 and 12 slices.
+* The title does not write the destination (section 7: the destination keeps a 1-based slot index in dword 0 and zeros
+  after it), and the publications are not views of any recorded creation (section 9). So the device has to resolve the
+  texture from the record's address and write the descriptor.
+* Publishing the layer's own T# at a console heap destination through the real `CreateShaderResourceView` is already
+  measured (the pair path, sections 8-9, 10 of 60 in a boot).
+
+### 14.2 The mechanism
+
+For a texture-shaped description the slot-70 handler now decodes the 64-byte record (pure header), gates the shape and,
+if it holds:
+
+1. **Reuse.** A creation the title made at the record's +0x28 address (the slot 76/127/133 lifetime registry, by title VA
+   or GPU VA) with the publication's dimension/extent/format/mips is the resource; a texture this port already made for
+   that address is reused too. A creation at the address of another shape is refused by name rather than re-shaped.
+2. **Read.** No creation there: the readable span at the address is measured (the CPU half of a GPU-view reservation pair
+   first, the measured layout the placed import reads through, else the address itself). A span of zero is an unreadable
+   address; a span shorter than subresource 0 is a count/size mismatch. Both are refusals before anything is made.
+3. **Create and register.** The described committed texture is made through the **existing** slot-133 placed-resource
+   handler (`set_placed_at_va_handler` / `create_buffer_at_host_address`), whose texture branch creates the committed
+   stand-in and registers it at the console address in the layer's `placed_resources` - so a later draw or a fetched T#
+   that names that address resolves to it. The description is normalized exactly like the slot-133 texture path: PC layout
+   UNKNOWN, no flags, one sample. No `d3d12_vulkan_device.cpp` change is made by this increment.
+4. **Fill.** Subresource 0 (mip 0, layer 0, slice 0) is copied row-major from the title's bytes with
+   `ID3D12Resource::WriteToSubresource`, the layer's blocking CPU-copy path (host image copy or host-visible staging +
+   CopyTexture replay). Mips > 0 and array layers > 0 are not filled.
+5. **Publish.** The real device's `CreateShaderResourceView` with the pair path's view description writes the layer's own
+   GFX10 T# at the title destination. No console T# encoding is inferred.
+
+The branch runs before the shape pairing; a call it declines falls through to the pairing and then to the measured refusal.
+
+### 14.3 Switches (all off by default)
+
+| switch | default | meaning |
+|---|---|---|
+| `PALMETTO_SLOT70_TEXVIEW=1` | off | the one behavioural switch. With it off the slot answers exactly what it answers today (inline `E_NOTIMPL`, destination untouched). Added to `slot70_measurement_enabled()`. |
+| `PALMETTO_SLOT70_TEXVIEW_READBACK=1` | off | diagnostic: once per made texture, copy its first 128x128 texels back through `ReadFromSubresource` and print mean/min/max/non-black. The content arm that needs no draw. |
+| `PALMETTO_SLOT70_TEXVIEW_MAX` | unset (64 MiB) | the per-texture subresource-0 bound; a value switch, clamped to 4 KiB..1 GiB, unset/invalid keeps 64 MiB. |
+
+### 14.4 Refusals (named, counted, no descriptor write)
+
+The record/description rules: a short or unreadable record; a zero or past-48-bit address; a component mapping without the
+always-set bit; a non-texture dimension; a format with no modelled footprint; a non-linear layout (only 0, 1 and 0x100
+are accepted: a swizzle needs a detile); a multisampled description; a GPU-written description (render target,
+depth-stencil, unordered access, shader-resource denied); an extent/array/mip count outside the port's bounds; a
+subresource-0 payload over the cap. The runtime rules: an unwritable destination; an address not readable in this
+process; a readable span shorter than subresource 0 (count/size mismatch); a creation at the address of another shape;
+no slot-133 placed-resource handler registered (a GPU-free binary or a PC device behind the proxy); the layer refusing
+the committed texture; a failed fill; the port's texture count/byte budget. The first eight refusal lines print
+`[rt] d3d12_xs: slot 70 texview: refusing 0x<addr>: <reason>; no T# written`.
+
+### 14.5 Bounds
+
+The measured subresource-0 sizes: 1280x720 R9G9B9E5 = 3,686,400 B (largest); 256x128 R8 = 32,768 B; 128x72 R32_FLOAT
+mip 0 = 36,864 B; 256x1 RGBA8_SRGB = 1,024 B; 128x1 A8 = 128 B; 1x1 arrays 4..48 B. One boot's 60 publications total
+about 3.76 MiB. Enforced: the per-texture switch bound (default 64 MiB), 256 made textures and 256 MiB of made
+subresources per device (the header's constants), width/height <= 16384, 3D depth <= 8192, layers <= 8191, mips <= 15,
+samples = 1, subresource 0 only. The made textures are held with one reference each until the device proxy goes, then
+released before the layer device behind it.
+
+### 14.6 Logs and counters
+
+One line per made or reused publication (first 8 and every 4096th call):
+`[rt] d3d12_xs: slot 70 texview: made title VA 0x<addr> dim=3 0x100 x 0x80 format=0x3d mips=0x1 array=0x1 -> 32768 B of
+subresource 0, layer T# at dest page=0x... off=0x..., call=N, published #k`. The readback line:
+`[rt] d3d12_xs: slot 70 texview readback: title VA 0x<addr> 0x100 x 0x80 format 0x3d: first 128 x 128 texels, 16384 byte(s):
+mean M min N max P non-black B/16384`. Every 4096 calls the slot-70 summary adds
+`[rt] d3d12_xs: slot 70 texview: <n> T# published (<made> made, <reused> reused), <m> refused: <u> address unreadable,
+<s> count/size mismatch, <o> over the cap, <x> other; <b> byte(s) of subresource 0 read` (only with the switch on).
+The texture-shaped probe also prints, with `PALMETTO_SLOT70_PROBE=1`, the description's layout/samples/flags and the
+record's +0x00/+0x04/+0x08/+0x3C words (settles unknowns U1/U3/U5/U6/U7 of the design note).
+
+### 14.7 The arm
+
+Frozen binary, shared boot lock, the survival base environment (documented in the task ledger) plus:
+
+```
+PALMETTO_SLOT70_TEXVIEW=1
+PALMETTO_SLOT70_TEXVIEW_READBACK=1
+PALMETTO_SLOT70_PROBE=1
+```
+
+`D:\leonida-work\fsrstable\boot_arm.ps1 -Light -TimeoutSec 150 -Who r83a -Tag slot70-texview -ExtraEnv
+'PALMETTO_SLOT70_TEXVIEW=1|PALMETTO_SLOT70_TEXVIEW_READBACK=1|PALMETTO_SLOT70_PROBE=1|PALMETTO_SHADERS=D:\leonida-work\shaders\spirv|...'`
+(the survival base env, `|`-separated). Expected: 60 publication lines (or fewer if a shape is refused by name, which
+the refusal line names); readback lines for the 16/16 shapes with non-black > 0 and max > 0 - in particular the 256x128
+R8 atlas (call 4) whose title memory measured 16/16 non-zero dwords, and the 1x1 arrays at 24/24 and 48/48 bytes; the
+shapes measured 0/16 stay zero, which is the content gate's answer, not a failure of the fill. Control: the same binary
+and environment with `PALMETTO_SLOT70_TEXVIEW=0` - no texview publication or readback line, the destination untouched,
+the measured refusal for the 60 calls. The delivery/pixel arm is separate: it needs a draw whose table names one of the
+published T#s (sections 8-9 measured none of the armed draws doing so) and is not claimed by this increment.
+
+### 14.8 Tests
+
+`port/test/xs_proxy_mock_test.cpp` (GPU-free, no new target): the pure half checks the record offsets (+0x00/+0x04/+0x08/
++0x28/+0x3C), the seven measured formats, the measured payloads (24, 48, 128, 32,768, 3,686,400 and 36,864 bytes), the
+normalized creation description and every refusal name; the integration half installs a recording slot-133 handler and
+checks the make hand-off (address, normalized description), the `WriteToSubresource` fill, the real
+`CreateShaderResourceView` T# marker at the destination, reuse of a made texture, reuse of a recorded creation, the
+shape-mismatch refusal and the zero/unreadable/count-size/over-cap/format refusals with an untouched destination. The
+`--env-slots-invalid` run clears `PALMETTO_SLOT70_TEXVIEW` with the other slot-70 switches and keeps the byte-identical
+default refusal.
+
+### 14.9 Limits and open questions
+
+* Subresource 0 only: mips > 0 and array layers > 0 read whatever the stand-in was created with. The measured 7-mip
+  128x72 shape is the one affected (the placed import has the same limit, docs/texture_import.md).
+* The fill is one-shot at the publication; a texture the title rewrites afterwards is not refreshed (the layer's
+  per-submission placed import/refresh is the separate opt-in path, docs/peer_port_movie.md section 8, and this increment
+  does not change it).
+* The console address is resolved as the process-readable title VA (or the CPU half of a GPU-view pair). An
+  arena-form address (a layer arena offset below 4 GiB) is not resolvable from the Xbox-ABI proxy - the reverse map,
+  `console_arena_span`, lives in the layer and this increment does not call it - so it is refused as unreadable. The
+  measured 60 publications are title VAs.
+* The made texture reaches the layer through the slot-133 texture branch, so the layer logs it as a title-placed texture
+  (bounded `placed texture` lines) and, with `PALMETTO_TEXTURE_IMPORT=1`, also queues the ordinary placed import for it:
+  that import reads the same address again and is harmless (one more fill, same bytes) but is not needed by this port.
+* No console T# encoding is inferred, no detile exists for a swizzled publication, and nothing here claims a change to the
+  presented frame: the delivery arm above is still open.
+

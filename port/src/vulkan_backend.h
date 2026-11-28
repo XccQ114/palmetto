@@ -2413,8 +2413,10 @@ public:
         replay_.stage_title_span = std::move(stager);
     }
     // Diagnostic (docs/frame_capture.md, the colour path): binds layer images for the T#s a shader fetches itself out of
-    // its published matrix block. Opt-in (PALMETTO_TEXTURE_BIND_FETCHED).
-    void set_fetched_texture_binder(std::function<void(std::uint64_t)> binder) {
+    // its published matrix block. Opt-in (PALMETTO_TEXTURE_BIND_FETCHED); with PALMETTO_SAMPLED_CONTENT the same binder
+    // also builds a committed layer image from the title's host-readable pages for a T# with no created resource, and
+    // fills the caller's bounded report so the replay can print the per-draw decisions (PALMETTO_SAMPLED_CONTENT_LOG).
+    void set_fetched_texture_binder(std::function<void(std::uint64_t, SampledContentReport*)> binder) {
         replay_.bind_fetched_textures = std::move(binder);
     }
     // Diagnostic (docs/frame_capture.md): the project's constant-output pixel shader (fs_solid), created once from the

@@ -3743,6 +3743,15 @@ if(TARGET Vulkan::Headers)
       target_compile_definitions(frame_dump_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     endif()
     add_test(NAME frame_dump COMMAND frame_dump_test)
+    # The sampled-content fallback's pure half (src/sampled_content.h, docs/frame_capture.md section 10): the row-major
+    # format/size plan for a fetched T#, the created-resource/pages/refuse rule, the bounded cache admission rule and the
+    # 128x128 byte statistics. Synthetic bytes only (no GPU, no Vulkan loader).
+    add_executable(sampled_content_test test/sampled_content_test.cpp)
+    target_include_directories(sampled_content_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    if(WIN32)
+      target_compile_definitions(sampled_content_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+    add_test(NAME sampled_content COMMAND sampled_content_test)
     # WriteBufferImmediate suspends conditional rendering around vkCmdUpdateBuffer so Intel drivers do not drop it.
     add_executable(replay_write_immediate_predication_test test/replay_write_immediate_predication_test.cpp)
     target_link_libraries(replay_write_immediate_predication_test PRIVATE Vulkan::Headers)

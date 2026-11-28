@@ -603,6 +603,13 @@ std::unordered_map<uintptr_t, MappedPage> g_mapped;
 void watch_mapping_changed_locked(uintptr_t address);
 bool native_write_watch_before_unmap_locked(uintptr_t address);
 void native_write_watch_mapping_changed_locked(uintptr_t address);
+// PALMETTO_GPU_VIEW_POPULATE (defined with the GPU-view pairing below): the page-write index's map/unmap/delivery hooks
+// and the armed-span table. Declared here because map_page, unmap_page and the page-list delivery precede the pairing;
+// they lock g_gpu_view_dirty_mutex under g_phys_mutex, the one order the pairing's arm takes.
+void note_gpu_view_dirty_mapping_locked(std::uintptr_t address);
+void note_gpu_view_dirty_unmapping_locked(std::uintptr_t address);
+void note_gpu_view_dirty_physical_write_locked(const std::shared_ptr<Section>& section, std::uint64_t offset);
+void note_gpu_view_dirty_address_write(std::uintptr_t address, std::size_t bytes);
 SRWLOCK g_fault_lock = SRWLOCK_INIT;
 
 // The native write-fault path publishes only fixed-size intervals to its VEH. The handler never takes the tracker
@@ -853,6 +860,276 @@ void note_gpu_view_cpu_mapping_locked(uintptr_t address, std::uint64_t pages) {
      rt::xmem::gpu_view_resolved = &gpu_view_resolved_count, rt::xmem::gpu_view_refused = &gpu_view_refused_count,
      rt::xmem::gpu_view_cpu_map_pages = &gpu_view_cpu_map_page_count, true);
 
+// ---- PALMETTO_GPU_VIEW_POPULATE: the paired ranges' page-write marks (xmem.h; docs/peer_port_movie.md section 18) ----
+//
+// The device's population walk (d3d12_vulkan_device.cpp) asks this shim, once per tracked placed texture and submission,
+// whether a write touched the CPU span its import read. Two write classes matter, and this hook covers the one this file
+// owns:
+//   * a write through the shim's delivery paths - write_physical_pages (the DirectStorage frame destination, what a
+//     streamed texture's pages are) and the guarded-view delivery it repeats through armed page-watch ranges. Those are
+//     the writes whose arrival the device cannot see any other way;
+//   * a direct title store into the mapped CPU view. That is not interceptable here without arming the guard-page or
+//     native write-fault tracker over the span (the measured tools, and the reason the plane-refresh port keeps them
+//     opt-in: docs/peer_port_movie.md section 8.5). The walk's cheap head hash catches a head write; the shadow compare
+//     catches the rest when PALMETTO_PLANE_REFRESH is on. That limit is stated in section 18.5 of the page.
+//
+// The record is the same size as the population: which physical page's backing (section + offset) is mapped at which
+// address inside an armed span. write_physical_pages delivers by page number, so the identity is the key and the mark is
+// one hash lookup a delivered page - not a scan over the mapping table. Bounded to 8192 aliases; past that the shim
+// conservatively marks every armed span on every delivery (the walk's budget bounds the cost) and says so once.
+rt::xmem::GpuViewDirtyTable g_gpu_view_dirty;
+std::mutex g_gpu_view_dirty_mutex;  // the table and the page-view index; writers mark, the device thread arms/takes
+std::atomic<std::uint64_t> g_gpu_view_dirty_armed_spans{0};
+std::atomic<std::uint64_t> g_gpu_view_dirty_marks_seen{0};
+std::atomic<bool> g_gpu_view_dirty_alias_overflow{false};
+
+struct GpuViewDirtyIdentity {
+    const void* section = nullptr;
+    std::uint64_t offset = 0;
+};
+struct GpuViewDirtyIdentityHash {
+    std::size_t operator()(const GpuViewDirtyIdentity& identity) const noexcept {
+        const std::size_t left = std::hash<const void*>{}(identity.section);
+        const std::size_t right = std::hash<std::uint64_t>{}(identity.offset);
+        return left ^ (right * 0x9e3779b97f4a7c15ull);
+    }
+};
+struct GpuViewDirtyIdentityEqual {
+    bool operator()(const GpuViewDirtyIdentity& a, const GpuViewDirtyIdentity& b) const noexcept {
+        return a.section == b.section && a.offset == b.offset;
+    }
+};
+struct GpuViewDirtyAlias {
+    const void* section = nullptr;
+    std::uint64_t offset = 0;
+    std::size_t span = 0;
+};
+// address -> what is mapped there (to drop exactly one entry on an unmap), identity -> addresses (the write's lookup).
+std::unordered_map<std::uintptr_t, GpuViewDirtyAlias> g_gpu_view_dirty_by_address;
+std::unordered_map<GpuViewDirtyIdentity, std::vector<std::uintptr_t>, GpuViewDirtyIdentityHash,
+                   GpuViewDirtyIdentityEqual>
+    g_gpu_view_dirty_by_identity;
+constexpr std::size_t kGpuViewDirtyAliasMax = 8192;
+
+rt::xmem::GpuViewPopulatePlan& gpu_view_populate_plan_slot() {
+    static rt::xmem::GpuViewPopulatePlan plan = [] {
+        char value[64] = {};
+        std::size_t length = 0;
+        const errno_t error = getenv_s(&length, value, "PALMETTO_GPU_VIEW_POPULATE");
+        const bool set = error == 0 && length > 1;
+        const rt::xmem::GpuViewPopulatePlan parsed = rt::xmem::gpu_view_populate_plan_from(set ? value : nullptr);
+        if (parsed.enabled()) {
+            std::fprintf(stderr,
+                         "[rt] xmem: PALMETTO_GPU_VIEW_POPULATE=on: a placed texture imported through the GPU-view pair "
+                         "is re-copied when its paired pages changed, at most %u texture(s) / %llu B a submission "
+                         "(the import cap is %llu B while the walk is on)\n",
+                         parsed.max_textures, static_cast<unsigned long long>(parsed.max_bytes),
+                         static_cast<unsigned long long>(rt::xmem::gpu_view_populate_import_cap));
+        } else if (set) {
+            std::fprintf(stderr,
+                         "[rt] xmem: PALMETTO_GPU_VIEW_POPULATE=%s is not on: placed textures keep their one-shot "
+                         "import\n",
+                         value);
+        }
+        return parsed;
+    }();
+    return plan;
+}
+
+rt::xmem::GpuViewPopulatePlan populate_plan_value() { return gpu_view_populate_plan_slot(); }
+
+void gpu_view_dirty_publish_span_count_locked() {
+    g_gpu_view_dirty_armed_spans.store(g_gpu_view_dirty.spans(), std::memory_order_relaxed);
+}
+
+void gpu_view_dirty_clear_aliases_locked() {
+    g_gpu_view_dirty_by_address.clear();
+    g_gpu_view_dirty_by_identity.clear();
+}
+
+// g_phys_mutex and g_gpu_view_dirty_mutex held: one alias (address -> backing identity -> span).
+void gpu_view_dirty_add_alias_locked(std::uintptr_t address, const std::shared_ptr<Section>& section,
+                                     std::uint64_t offset, std::size_t span) {
+    const GpuViewDirtyIdentity identity{section.get(), offset};
+    const auto existing = g_gpu_view_dirty_by_address.find(address);
+    if (existing != g_gpu_view_dirty_by_address.end()) {
+        if (existing->second.section == identity.section && existing->second.offset == identity.offset &&
+            existing->second.span == span)
+            return;
+        // The address now shows another backing: drop the old alias before adding the new one.
+        const GpuViewDirtyIdentity old{existing->second.section, existing->second.offset};
+        const auto list = g_gpu_view_dirty_by_identity.find(old);
+        if (list != g_gpu_view_dirty_by_identity.end()) {
+            auto& addresses = list->second;
+            for (std::size_t i = 0; i < addresses.size(); ++i) {
+                if (addresses[i] != address) continue;
+                addresses[i] = addresses.back();
+                addresses.pop_back();
+                break;
+            }
+            if (addresses.empty()) g_gpu_view_dirty_by_identity.erase(list);
+        }
+        g_gpu_view_dirty_by_address.erase(existing);
+    }
+    if (g_gpu_view_dirty_by_address.size() >= kGpuViewDirtyAliasMax) {
+        if (!g_gpu_view_dirty_alias_overflow.exchange(true)) {
+            std::fprintf(stderr,
+                         "[rt] xmem: GPU-view populate: more than %zu page views in the armed spans; every armed span is "
+                         "marked dirty by a delivery (the walk's budget bounds the re-copies)\n",
+                         kGpuViewDirtyAliasMax);
+        }
+        gpu_view_dirty_clear_aliases_locked();
+        g_gpu_view_dirty.mark_all();
+        return;
+    }
+    g_gpu_view_dirty_by_address.emplace(address, GpuViewDirtyAlias{identity.section, identity.offset, span});
+    g_gpu_view_dirty_by_identity[identity].push_back(address);
+}
+
+// g_phys_mutex and g_gpu_view_dirty_mutex held: the address is about to hold another page (or none).
+void gpu_view_dirty_remove_alias_locked(std::uintptr_t address) {
+    const auto existing = g_gpu_view_dirty_by_address.find(address);
+    if (existing == g_gpu_view_dirty_by_address.end()) return;
+    const GpuViewDirtyIdentity identity{existing->second.section, existing->second.offset};
+    const auto list = g_gpu_view_dirty_by_identity.find(identity);
+    if (list != g_gpu_view_dirty_by_identity.end()) {
+        auto& addresses = list->second;
+        for (std::size_t i = 0; i < addresses.size(); ++i) {
+            if (addresses[i] != address) continue;
+            addresses[i] = addresses.back();
+            addresses.pop_back();
+            break;
+        }
+        if (addresses.empty()) g_gpu_view_dirty_by_identity.erase(list);
+    }
+    g_gpu_view_dirty_by_address.erase(existing);
+}
+
+// g_phys_mutex held: called by map_page once the page is mapped. The fast path is one atomic read when no span is armed.
+void note_gpu_view_dirty_mapping_locked(std::uintptr_t address) {
+    if (g_gpu_view_dirty_armed_spans.load(std::memory_order_relaxed) == 0) return;
+    const auto mapped = g_mapped.find(address);
+    if (mapped == g_mapped.end()) return;
+    std::lock_guard lock(g_gpu_view_dirty_mutex);
+    if (g_gpu_view_dirty_alias_overflow.load(std::memory_order_relaxed)) {
+        g_gpu_view_dirty.mark_all();
+        return;
+    }
+    const std::size_t span = g_gpu_view_dirty.span_at(address);
+    if (span == rt::xmem::GpuViewDirtyTable::npos) return;
+    gpu_view_dirty_add_alias_locked(address, mapped->second.section, mapped->second.offset, span);
+}
+
+// g_phys_mutex held: called by unmap_page before the mapping goes away.
+void note_gpu_view_dirty_unmapping_locked(std::uintptr_t address) {
+    if (g_gpu_view_dirty_armed_spans.load(std::memory_order_relaxed) == 0) return;
+    std::lock_guard lock(g_gpu_view_dirty_mutex);
+    gpu_view_dirty_remove_alias_locked(address);
+}
+
+// g_phys_mutex held: a page's backing was written by write_physical_pages. Every armed span that has this backing mapped
+// is marked; the walk re-copies it before the submission that can sample it.
+void note_gpu_view_dirty_physical_write_locked(const std::shared_ptr<Section>& section, std::uint64_t offset) {
+    if (g_gpu_view_dirty_armed_spans.load(std::memory_order_relaxed) == 0) return;
+    std::lock_guard lock(g_gpu_view_dirty_mutex);
+    if (g_gpu_view_dirty_alias_overflow.load(std::memory_order_relaxed)) {
+        const std::size_t marked = g_gpu_view_dirty.mark_all();
+        if (marked) g_gpu_view_dirty_marks_seen.fetch_add(marked, std::memory_order_relaxed);
+        return;
+    }
+    const auto found = g_gpu_view_dirty_by_identity.find(GpuViewDirtyIdentity{section.get(), offset});
+    if (found == g_gpu_view_dirty_by_identity.end()) return;
+    for (const std::uintptr_t address : found->second) {
+        const auto alias = g_gpu_view_dirty_by_address.find(address);
+        if (alias == g_gpu_view_dirty_by_address.end()) continue;
+        if (g_gpu_view_dirty.mark_span(alias->second.span))
+            g_gpu_view_dirty_marks_seen.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// Any lock context: a write through an address inside an armed span (the guarded-view delivery has the address itself).
+void note_gpu_view_dirty_address_write(std::uintptr_t address, std::size_t bytes) {
+    if (g_gpu_view_dirty_armed_spans.load(std::memory_order_relaxed) == 0 || !bytes) return;
+    std::lock_guard lock(g_gpu_view_dirty_mutex);
+    const std::size_t marked = g_gpu_view_dirty.mark(address, bytes);
+    if (marked) g_gpu_view_dirty_marks_seen.fetch_add(marked, std::memory_order_relaxed);
+}
+
+// The hook half (xmem.h): arm/forget/take and the counter. arm is the device's, called after a pair-resolved import
+// succeeded; it also indexes the pages the span maps now, so a delivery that arrives before any remap is still seen.
+bool arm_gpu_view_dirty(std::uint64_t cpu_va, std::uint64_t bytes) {
+    const rt::xmem::GpuViewPopulatePlan plan = gpu_view_populate_plan_slot();
+    if (!plan.enabled() || !cpu_va || !bytes) return false;
+    const std::lock_guard phys(g_phys_mutex);
+    const std::lock_guard lock(g_gpu_view_dirty_mutex);
+    switch (g_gpu_view_dirty.arm(cpu_va, bytes)) {
+        case rt::xmem::GpuViewDirtyTable::Arm::invalid:
+        case rt::xmem::GpuViewDirtyTable::Arm::full:
+            return false;
+        case rt::xmem::GpuViewDirtyTable::Arm::already:
+            return true;
+        case rt::xmem::GpuViewDirtyTable::Arm::armed:
+            break;
+    }
+    gpu_view_dirty_publish_span_count_locked();
+    g_gpu_view_dirty_alias_overflow.store(false, std::memory_order_relaxed);
+    gpu_view_dirty_clear_aliases_locked();
+    const std::size_t spans = g_gpu_view_dirty.spans();
+    if (!spans) return true;
+    const std::size_t span = spans - 1;
+    // Index the pages the span maps at arm time, one 64 KiB slot at a time (bounded by the texture's size).
+    for (std::uint64_t at = cpu_va; at < cpu_va + bytes; at += 0x10000) {
+        const auto mapped = g_mapped.find(static_cast<std::uintptr_t>(at));
+        if (mapped == g_mapped.end()) continue;
+        gpu_view_dirty_add_alias_locked(static_cast<std::uintptr_t>(at), mapped->second.section,
+                                        mapped->second.offset, span);
+        if (g_gpu_view_dirty_alias_overflow.load(std::memory_order_relaxed)) break;
+    }
+    return true;
+}
+
+void forget_gpu_view_dirty(std::uint64_t cpu_va) {
+    const std::lock_guard phys(g_phys_mutex);
+    const std::lock_guard lock(g_gpu_view_dirty_mutex);
+    if (!g_gpu_view_dirty.forget(cpu_va)) return;
+    gpu_view_dirty_clear_aliases_locked();
+    g_gpu_view_dirty_alias_overflow.store(false, std::memory_order_relaxed);
+    gpu_view_dirty_publish_span_count_locked();
+    // Re-index what is still armed from the live mapping table: a forget drops any span, so a full rebuild is the honest
+    // answer (bounded by the spans' pages, and it happens when a texture leaves the walk, not per submission).
+    for (std::size_t span = 0; span < g_gpu_view_dirty.spans(); ++span) {
+        const auto& armed = g_gpu_view_dirty.span(span);
+        for (std::uint64_t at = armed.base; at < armed.base + armed.size; at += 0x10000) {
+            const auto mapped = g_mapped.find(static_cast<std::uintptr_t>(at));
+            if (mapped == g_mapped.end()) continue;
+            gpu_view_dirty_add_alias_locked(static_cast<std::uintptr_t>(at), mapped->second.section,
+                                            mapped->second.offset, span);
+        }
+    }
+}
+
+bool take_gpu_view_dirty(std::uint64_t cpu_va) {
+    const std::lock_guard lock(g_gpu_view_dirty_mutex);
+    return g_gpu_view_dirty.take(cpu_va);
+}
+
+// The walk took the verdict but its re-copy was refused: flag the span again so the next submission retries it.
+void mark_gpu_view_dirty(std::uint64_t cpu_va) {
+    const std::lock_guard lock(g_gpu_view_dirty_mutex);
+    const std::size_t index = g_gpu_view_dirty.index_of(cpu_va);
+    if (index == rt::xmem::GpuViewDirtyTable::npos) return;
+    if (g_gpu_view_dirty.mark_span(index))
+        g_gpu_view_dirty_marks_seen.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t gpu_view_dirty_marks_count() { return g_gpu_view_dirty_marks_seen.load(std::memory_order_relaxed); }
+
+[[maybe_unused]] const bool g_gpu_view_populate_hooks_installed =
+    (rt::xmem::gpu_view_populate = &populate_plan_value, rt::xmem::gpu_view_dirty_arm = &arm_gpu_view_dirty,
+     rt::xmem::gpu_view_dirty_forget = &forget_gpu_view_dirty, rt::xmem::gpu_view_dirty_take = &take_gpu_view_dirty,
+     rt::xmem::gpu_view_dirty_mark = &mark_gpu_view_dirty,
+     rt::xmem::gpu_view_dirty_marks = &gpu_view_dirty_marks_count, true);
+
 // PVOID XMemVirtualAlloc(address, size, allocationType, attributes, protect). All 23 calls of the measured title pass a
 // nonzero attribute word; its bits are not decoded and nothing on the host depends on them, so it is accepted and only
 // recorded (xmem_attributes). Its types cover committed 2 MiB and 64 KiB pages, reserve-only 64 KiB windows for physical pages, one
@@ -1080,6 +1357,8 @@ bool unmap_page(uintptr_t address, uint64_t* removed_page = nullptr, bool notify
                                            MEM_PRESERVE_PLACEHOLDER)) {
             return false;
         }
+        // PALMETTO_GPU_VIEW_POPULATE: the address is about to hold another page, so its page-write alias goes.
+        note_gpu_view_dirty_unmapping_locked(address);
         g_mapped.erase(it);
     }
     if (removed_page) *removed_page = old_page;
@@ -1127,6 +1406,11 @@ bool map_page(uintptr_t address, uint64_t page, DWORD protect) {
                                            it->second.offset, kPhysicalPageSize, MEM_REPLACE_PLACEHOLDER, protect,
                                            nullptr, 0);
         if (view) g_mapped[address] = MappedPage{page, it->second.section, it->second.offset};
+        if (view) {
+            // PALMETTO_GPU_VIEW_POPULATE: a page that lands inside an armed CPU span joins the page-write index, so a
+            // later delivery of that page's backing names the placed texture it feeds.
+            note_gpu_view_dirty_mapping_locked(address);
+        }
     }
     if (!view) {
         if (old_page) {
@@ -2107,6 +2391,8 @@ std::uint32_t deliver_span_through_watch(const std::shared_ptr<Section>& section
                 const bool guarded =
                     VirtualQuery(chunk, &info, sizeof info) == sizeof info && (info.Protect & PAGE_GUARD) != 0;
                 std::memcpy(chunk, source + done, take);
+                // PALMETTO_GPU_VIEW_POPULATE: this delivery wrote through a title address inside an armed span.
+                note_gpu_view_dirty_address_write(reinterpret_cast<std::uintptr_t>(chunk), take);
                 const auto chunk_page = reinterpret_cast<std::uintptr_t>(chunk) & ~static_cast<std::uintptr_t>(kWatchPage - 1);
                 if (chunk_page >= range.start && chunk_page < range.end) {
                     if (!guarded) record_watch_trip(chunk_page, true);
@@ -2543,6 +2829,12 @@ GpuViewPairPlan set_gpu_view_pair_plan(GpuViewPairPlan plan) {
     return plan;
 }
 
+// Test seam for the population half too (xmem.h): replaces the process plan; a boot only ever parses the environment.
+GpuViewPopulatePlan set_gpu_view_populate_plan(GpuViewPopulatePlan plan) {
+    gpu_view_populate_plan_slot() = plan;
+    return plan;
+}
+
 // The switch is parsed only when a caller explicitly requests the native write-fault arm. With it unset, no page is
 // protected and the existing first-touch / PAGE_GUARD behavior is unchanged.
 NativeWriteWatchPlan native_write_watch_plan_from(const char* value) {
@@ -2935,6 +3227,9 @@ bool write_physical_pages_impl(const rt::xmem::PhysicalPageWrite* spans, std::si
     std::size_t at = 0;
     for (std::size_t i = 0; i < count; ++i) {
         std::memcpy(backing[i] + spans[i].offset, data + at, spans[i].bytes);
+        // PALMETTO_GPU_VIEW_POPULATE: the delivered page's backing is what every title mapping reads, so an armed CPU
+        // span that maps this page is dirty now (one hash lookup; nothing when no span is armed).
+        note_gpu_view_dirty_physical_write_locked(backing_sections[i], backing_offsets[i]);
         native_write_watch_mark_physical_locked(backing_sections[i], backing_offsets[i]);
         std::uint32_t recorded = 0;
         result.watch_views +=

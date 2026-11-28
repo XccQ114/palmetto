@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 namespace rt::xmem {
 
@@ -291,6 +292,191 @@ inline GpuViewCountFn gpu_view_cpu_map_pages = nullptr;     // 64 KiB pages the 
 // now in effect. The production path never calls it; xmem.cpp implements it.
 GpuViewPairPlan set_gpu_view_pair_plan(GpuViewPairPlan plan);
 
+// ---- PALMETTO_GPU_VIEW_POPULATE: the population half of the GPU-view pairing (docs/peer_port_movie.md section 18) ----
+//
+// The pairing above is the addressing half: a placed texture's console VA resolves to the same offset in the title's CPU
+// reservation, and the one-shot import copies subresource 0 once. The measured boot (docs/peer_port_movie.md section
+// 11.4, section 20.31) then logs imports of 8,294,400 B and 2,073,600 B placed textures through the pair, but the title
+// writes the same pages afterwards (the deferred fill and the streamed frame), and `placed_imported_` stops every later
+// import: the image keeps the frame the first import took, and a head that was all zero when it was imported stays zero
+// for the process's lifetime. This section is the pure half of the bounded population: the switch and its per-submission
+// budget, the cheap head hash the walk compares, the dirty-range table the shim's page-write hook marks and the walk
+// consumes, and the one-line boot report.
+//
+// Off by default. With the switch unset nothing is armed, no range is marked, the import cap stays 16 MiB and no report
+// line prints: the default path is the tree's one-shot import, byte for byte.
+enum class GpuViewPopulateMode : std::uint8_t {
+    off = 0,
+    on = 1,
+};
+
+// PALMETTO_GPU_VIEW_POPULATE:
+//   unset, empty, `0`, `off` or any unknown word   the tree before this port: the one-shot import, the 16 MiB cap, no
+//                                                   shadow, no walk, no line.
+//   `on`, `1`, `yes`, `true` (case-insensitive)    re-copy subresource 0 of a title-placed texture that was imported
+//                                                   through a pair when its pages changed, before the submission that can
+//                                                   sample it, bounded per submission (below).
+//   `on:<textures>:<bytes>` (or `on::<bytes>`)      the same, with either per-submission bound overridden. A missing or
+//                                                   unreadable field keeps its default; the switch is never enabled by a
+//                                                   typo.
+struct GpuViewPopulatePlan {
+    GpuViewPopulateMode mode = GpuViewPopulateMode::off;
+    std::uint32_t max_textures = 4;                    // at most this many re-copies in one submission
+    std::uint64_t max_bytes = std::uint64_t(8) << 20;  // at most this many bytes re-copied in one submission
+    std::uint64_t head_bytes = 64;                     // the cheap change hash's window (the first bytes of subresource 0)
+    bool enabled() const { return mode == GpuViewPopulateMode::on; }
+};
+
+// The import size cap a paired placed texture gets while the walk is on. The pre-port cap is 16 MiB (sized to the
+// measured 512 B - 65,024 B title-written population, docs/texture_import.md); the population the pair serves is the
+// placed texture itself - a 4K R8 subresource is 8,294,400 B, a 4K RGBA8 one 33,177,600 B, a 1440p R8 one 2,073,600 B -
+// so the cap is 64 MiB while the switch is on, which covers the 4K RGBA8 case with room for another plane. The
+// PALMETTO_TEXTURE_IMPORT_MAX value switch still overrides either default; the recommended arm value is 67108864.
+inline constexpr std::uint64_t gpu_view_populate_import_cap = std::uint64_t(64) << 20;
+
+// The pure parse of the switch text. Case-insensitive on the mode word only; numbers are decimal or 0x hex.
+GpuViewPopulatePlan gpu_view_populate_plan_from(const char* value);
+
+// The process's plan, parsed once from the environment (implemented in port/shims/xmem.cpp; the device reaches it
+// through the hook below, so a GPU test binary that links no xmem sees the default, off).
+using GpuViewPopulatePlanFn = GpuViewPopulatePlan (*)();
+inline GpuViewPopulatePlanFn gpu_view_populate = nullptr;
+
+// Test seam (port/test/xmem_test.cpp): overrides the process plan and returns the plan now in effect.
+GpuViewPopulatePlan set_gpu_view_populate_plan(GpuViewPopulatePlan plan);
+
+// What one submission may re-copy: at most `max_textures` whole subresources and at most `max_bytes` bytes, both from
+// the plan. A subresource larger than the whole byte bound is never admitted (the arm raises the bound with
+// `on:<textures>:<bytes>`); the round-robin walk defers it to the next submission instead of spending the bound on a
+// partial copy, which would leave the image half old and half new.
+class GpuViewPopulateBudget {
+public:
+    explicit GpuViewPopulateBudget(const GpuViewPopulatePlan& plan)
+        : max_textures_(plan.max_textures), remaining_(plan.max_bytes) {}
+    bool take(std::uint64_t bytes) {
+        if (!bytes || admitted_ >= max_textures_ || bytes > remaining_) return false;
+        remaining_ -= bytes;
+        ++admitted_;
+        return true;
+    }
+    std::uint32_t admitted() const { return admitted_; }
+    std::uint32_t max_textures() const { return max_textures_; }
+    std::uint64_t remaining() const { return remaining_; }
+
+private:
+    std::uint32_t max_textures_ = 0;
+    std::uint32_t admitted_ = 0;
+    std::uint64_t remaining_ = 0;
+};
+
+// The dirty-range table: the CPU spans of the placed textures imported through a pair, and the flag the shim's
+// page-write hook sets when its own delivery paths (port/shims/xmem.cpp: write_physical_pages and the guarded-view
+// delivery) write a physical page a span maps. Bounded to 32 spans (the measured population is a few textures a boot);
+// a span is armed when the import succeeded, taken (and cleared) by the walk, forgotten when the texture leaves it.
+class GpuViewDirtyTable {
+public:
+    static constexpr std::size_t max_spans = 32;
+    static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+    enum class Arm : std::uint8_t {
+        armed = 0,    // the span is now tracked
+        already = 1,  // the same CPU span is already armed (the import retried)
+        full = 2,     // the table's bound is reached: the caller keeps the hash compare only
+        invalid = 3,  // a null span or one whose end would wrap the address space
+    };
+    struct Span {
+        std::uint64_t base = 0;
+        std::uint64_t size = 0;
+        bool dirty = false;
+    };
+
+    Arm arm(std::uint64_t cpu_va, std::uint64_t bytes);
+    bool forget(std::uint64_t cpu_va);
+    // Marks every armed span [address, address + bytes) intersects and returns how many were clean before.
+    std::size_t mark(std::uint64_t address, std::uint64_t bytes);
+    // The index of the span containing `address`, or npos.
+    std::size_t span_at(std::uint64_t address) const;
+    std::size_t index_of(std::uint64_t cpu_va) const;
+    // Marks the span at `index` (the page-write hook's identity match) and returns whether it was clean before.
+    bool mark_span(std::size_t index);
+    // The conservative fallback when the shim's reverse page index overflows: every span is dirty.
+    std::size_t mark_all();
+    // Returns the span's flag and clears it: the walk's one read of the page-write hook's verdict.
+    bool take(std::uint64_t cpu_va);
+    bool dirty(std::uint64_t cpu_va) const;
+    std::size_t spans() const { return count_; }
+    std::uint64_t marks() const { return marks_; }  // spans flagged by mark/mark_span/mark_all since the process started
+    const Span& span(std::size_t index) const { return spans_[index]; }
+    void clear();
+
+private:
+    Span spans_[max_spans]{};
+    std::size_t count_ = 0;
+    std::uint64_t marks_ = 0;
+};
+
+// The page-write hooks port/shims/xmem.cpp fills in. A GPU-free test binary that links no xmem keeps them null and the
+// device's walk is the hash compare alone.
+using GpuViewDirtyArmFn = bool (*)(std::uint64_t cpu_va, std::uint64_t bytes);
+using GpuViewDirtyForgetFn = void (*)(std::uint64_t cpu_va);
+using GpuViewDirtyTakeFn = bool (*)(std::uint64_t cpu_va);
+using GpuViewDirtyMarkFn = void (*)(std::uint64_t cpu_va);
+using GpuViewDirtyCountFn = std::uint64_t (*)();
+inline GpuViewDirtyArmFn gpu_view_dirty_arm = nullptr;   // false: off, the span bound is full, or the range is invalid
+inline GpuViewDirtyForgetFn gpu_view_dirty_forget = nullptr;
+inline GpuViewDirtyTakeFn gpu_view_dirty_take = nullptr;  // the page-write hook's verdict for one span
+// Re-flags a span whose verdict the walk took but could not spend (a refused copy): the next submission retries it.
+inline GpuViewDirtyMarkFn gpu_view_dirty_mark = nullptr;
+inline GpuViewDirtyCountFn gpu_view_dirty_marks = nullptr;  // write marks the hook recorded
+
+// FNV-1a over the first `look` bytes of a subresource: the cheap change signal the walk takes before it spends the
+// re-copy budget. A changed first 64 bytes is a write at the head; a change past the window is caught by the page-write
+// hook (a delivery through the paired CPU span) or by the plane-refresh shadow compare when that switch is on. Pure and
+// zero-length safe, so the xmem test checks it.
+inline std::uint64_t gpu_view_head_hash(const std::uint8_t* bytes, std::size_t look) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;  // FNV-1a offset basis
+    if (!bytes) return hash;
+    for (std::size_t i = 0; i < look; ++i) {
+        hash ^= std::uint64_t(bytes[i]);
+        hash *= 0x100000001b3ull;  // FNV-1a prime
+    }
+    return hash;
+}
+
+// The boot's counters (one line, the style of the plane-refresh report). Sums are 64-bit: a boot submits tens of
+// thousands of times.
+struct GpuViewPopulateCounters {
+    std::uint64_t submissions = 0;     // per-submission walks entered with the switch on
+    std::uint64_t tracked = 0;         // texture-submission pairs walked
+    std::uint64_t hashed = 0;          // cheap head hashes taken
+    std::uint64_t dirty = 0;           // page-write-hook marks that made a re-copy happen
+    std::uint64_t changed = 0;         // walks that found a change (hash or hook)
+    std::uint64_t unchanged = 0;       // walks whose head hash matched and no hook mark
+    std::uint64_t uploaded = 0;        // re-copies that reached the image
+    std::uint64_t upload_bytes = 0;    // bytes re-copied
+    std::uint64_t deferred = 0;        // walked textures the submission's budget did not admit
+    std::uint64_t unreadable = 0;      // title pages not readable at compare time (left as they were)
+    std::uint64_t dropped = 0;         // textures that left the walk (shape change, a failed re-copy)
+};
+
+// The one-line report, written into `out` (empty text when `out` is null or too small); pure.
+inline void write_gpu_view_populate_report(const GpuViewPopulateCounters& counters, char* out, std::size_t bytes) {
+    if (!out || !bytes) return;
+    std::snprintf(out, bytes,
+                  "GPU-view populate: %llu walked (texture-submission), %llu submission(s), %llu hashed, %llu "
+                  "dirty-marked, %llu changed, %llu unchanged, %llu re-copied (%llu B), %llu deferred, %llu unreadable, "
+                  "%llu dropped",
+                  static_cast<unsigned long long>(counters.tracked), static_cast<unsigned long long>(counters.submissions),
+                  static_cast<unsigned long long>(counters.hashed), static_cast<unsigned long long>(counters.dirty),
+                  static_cast<unsigned long long>(counters.changed), static_cast<unsigned long long>(counters.unchanged),
+                  static_cast<unsigned long long>(counters.uploaded),
+                  static_cast<unsigned long long>(counters.upload_bytes),
+                  static_cast<unsigned long long>(counters.deferred),
+                  static_cast<unsigned long long>(counters.unreadable),
+                  static_cast<unsigned long long>(counters.dropped));
+}
+
+// ---- implementation (pure, inline) -------------------------------------------------------------------------------
+
 // Console queue slot 31 (CopyPageMappingsBatchX, port/shims/d3d12_xs_device.cpp): the command-object proxy is also
 // compiled into GPU-free test binaries that link no xmem, so the mapping primitive is a hook this file's
 // implementation fills in and a test can replace. Each call gives `pages` 64 KiB destination pages a second view of
@@ -481,5 +667,183 @@ struct PageBatch {
     const PageRange* ranges;
 };
 static_assert(sizeof(PageRange) == 12 && sizeof(PageBatch) == 24, "the measured console page batch layout");
+
+// ---- PALMETTO_GPU_VIEW_POPULATE: the pure implementation ---------------------------------------------------------
+//
+// The switch parse, the dirty-range table and the head hash are inline here so a GPU-free test binary (and the device
+// binary, which links no xmem.cpp) shares the one definition. The runtime's page-write hook and plan storage are in
+// port/shims/xmem.cpp.
+
+namespace gpu_view_populate_detail {
+
+inline bool ascii_equal(const char* text, const char* word) {
+    if (!text || !word) return false;
+    for (; *word; ++text, ++word) {
+        char left = *text;
+        if (left >= 'A' && left <= 'Z') left = char(left - 'A' + 'a');
+        if (left != *word) return false;
+    }
+    return *text == '\0';
+}
+
+inline int ascii_lower(char c) { return (c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c; }
+
+// One number at `at`: decimal or 0x hex, must end at ':' or the end of the text. Advances `at` past the number (not the
+// delimiter); false, with `at` unchanged, when there is no digits-only number there.
+inline bool number(const char*& at, std::uint64_t& out) {
+    const char* cursor = at;
+    std::uint64_t value = 0;
+    bool any = false;
+    if (cursor[0] == '0' && (cursor[1] == 'x' || cursor[1] == 'X')) {
+        cursor += 2;
+        while (true) {
+            const char c = *cursor;
+            int digit = -1;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            if (digit < 0) break;
+            value = (value << 4) | static_cast<std::uint64_t>(digit);
+            any = true;
+            ++cursor;
+        }
+    } else {
+        while (*cursor >= '0' && *cursor <= '9') {
+            value = value * 10 + static_cast<std::uint64_t>(*cursor - '0');
+            any = true;
+            ++cursor;
+        }
+    }
+    if (!any || (*cursor != '\0' && *cursor != ':')) return false;
+    out = value;
+    at = cursor;
+    return true;
+}
+
+}  // namespace gpu_view_populate_detail
+
+inline GpuViewPopulatePlan gpu_view_populate_plan_from(const char* value) {
+    GpuViewPopulatePlan plan;
+    using gpu_view_populate_detail::ascii_equal;
+    using gpu_view_populate_detail::number;
+    if (!value || !*value) return plan;
+    // The mode word is the text before the first ':' (or the whole value). Only the documented on words enable it.
+    const char* colon = value;
+    while (*colon && *colon != ':') ++colon;
+    char word[8] = {};
+    const std::size_t length = static_cast<std::size_t>(colon - value);
+    if (length < sizeof(word)) {
+        for (std::size_t i = 0; i < length; ++i) word[i] = static_cast<char>(gpu_view_populate_detail::ascii_lower(value[i]));
+    }
+    const bool on = ascii_equal(word, "on") || ascii_equal(word, "1") || ascii_equal(word, "yes") ||
+                    ascii_equal(word, "true");
+    if (!on) return plan;
+    plan.mode = GpuViewPopulateMode::on;
+    const char* at = colon;
+    std::uint64_t parsed = 0;
+    if (*at == ':') {
+        ++at;
+        if (number(at, parsed) && parsed > 0) plan.max_textures = static_cast<std::uint32_t>(parsed);
+        if (*at == ':') {
+            ++at;
+            if (number(at, parsed) && parsed > 0) plan.max_bytes = parsed;
+        }
+    }
+    return plan;
+}
+
+inline GpuViewDirtyTable::Arm GpuViewDirtyTable::arm(std::uint64_t cpu_va, std::uint64_t bytes) {
+    if (!cpu_va || !bytes || cpu_va > UINT64_MAX - bytes) return Arm::invalid;
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (spans_[i].base == cpu_va && spans_[i].size == bytes) return Arm::already;
+    }
+    if (count_ == max_spans) return Arm::full;
+    spans_[count_].base = cpu_va;
+    spans_[count_].size = bytes;
+    spans_[count_].dirty = false;
+    ++count_;
+    return Arm::armed;
+}
+
+inline bool GpuViewDirtyTable::forget(std::uint64_t cpu_va) {
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (spans_[i].base != cpu_va) continue;
+        spans_[i] = spans_[count_ - 1];
+        spans_[count_ - 1] = Span{};
+        --count_;
+        return true;
+    }
+    return false;
+}
+
+inline std::size_t GpuViewDirtyTable::mark(std::uint64_t address, std::uint64_t bytes) {
+    if (!address || !bytes || address > UINT64_MAX - bytes) return 0;
+    std::size_t marked = 0;
+    for (std::size_t i = 0; i < count_; ++i) {
+        Span& span = spans_[i];
+        // [address, address + bytes) intersects [base, base + size), without overflowing either.
+        const bool intersects = (address >= span.base)
+                                    ? address - span.base < span.size
+                                    : span.base - address < bytes;
+        if (!intersects || span.dirty) continue;
+        span.dirty = true;
+        ++marked;
+    }
+    marks_ += marked;
+    return marked;
+}
+
+inline std::size_t GpuViewDirtyTable::span_at(std::uint64_t address) const {
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (address >= spans_[i].base && address - spans_[i].base < spans_[i].size) return i;
+    }
+    return npos;
+}
+
+inline std::size_t GpuViewDirtyTable::index_of(std::uint64_t cpu_va) const {
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (spans_[i].base == cpu_va) return i;
+    }
+    return npos;
+}
+
+inline bool GpuViewDirtyTable::mark_span(std::size_t index) {
+    if (index >= count_ || spans_[index].dirty) return false;
+    spans_[index].dirty = true;
+    ++marks_;
+    return true;
+}
+
+inline std::size_t GpuViewDirtyTable::mark_all() {
+    std::size_t marked = 0;
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (spans_[i].dirty) continue;
+        spans_[i].dirty = true;
+        ++marked;
+    }
+    marks_ += marked;
+    return marked;
+}
+
+inline bool GpuViewDirtyTable::take(std::uint64_t cpu_va) {
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (spans_[i].base != cpu_va) continue;
+        const bool was_dirty = spans_[i].dirty;
+        spans_[i].dirty = false;
+        return was_dirty;
+    }
+    return false;
+}
+
+inline bool GpuViewDirtyTable::dirty(std::uint64_t cpu_va) const {
+    const std::size_t index = index_of(cpu_va);
+    return index != npos && spans_[index].dirty;
+}
+
+inline void GpuViewDirtyTable::clear() {
+    for (std::size_t i = 0; i < max_spans; ++i) spans_[i] = Span{};
+    count_ = 0;
+    marks_ = 0;
+}
 
 }  // namespace rt::xmem

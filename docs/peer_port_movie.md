@@ -1807,3 +1807,192 @@ This round changes only [movie_overlay_readiness.h](../port/src/movie_overlay_re
 
 
 
+## 18. Implemented port 5: the population half of the GPU-view pairing (PALMETTO_GPU_VIEW_POPULATE)
+
+**Status: implemented behind an opt-in switch, tested GPU-free, and measured on one light arm; the arm's numbers are in
+section 18.4.** This is the second half of section 11's rank-5 port. Section 11 made a placed texture's console VA
+resolve through the title's paired CPU reservation and the one-shot import read it; this increment keeps that imported
+image fed from the same reservation after the title's first write, which the one-shot import cannot. The code is our own
+in the tree's own terms: the pure half is in [xmem.h](../port/shims/xmem.h), the recording and the page-write hook in
+[xmem.cpp](../port/shims/xmem.cpp), the consumer in [d3d12_vulkan_device.cpp](../port/shims/d3d12_vulkan_device.cpp).
+No peer code was copied and no game data is in this increment; section 18.6 repeats the attribution.
+
+### 18.1 The measured gap
+
+The pairing boot of section 20.31 (`menus-r80-gpuview`, 150 s ALIVE) is the state this increment starts from. With
+`PALMETTO_GPU_VIEW_PAIR=1` and `PALMETTO_TEXTURE_IMPORT=1` the import resolves placed textures through the pair and copies
+them: a console VA `0x2116e840000` resolves through the paired CPU reservation at `0x20b6e840000` (subresource 0,
+8,294,400 B - the 4K texture) and a 2,073,600 B one (1440p) imports the same way, and the streamed CPU view also serves
+two command buffers. But the same boot logs many page heads that are all zero (the import waits for a fill that has not
+run), some refusals at the 16 MiB import cap, and the 4K readbacks and captures stay black.
+
+Two limits of that state are structural, not content:
+
+* **The import is one-shot.** `Resource::import_placed_pages` sets `placed_imported_` after its successful copy and every
+  later pending drain returns immediately, so a title that writes the paired pages *after* the first import (the deferred
+  fill, the streamed frame) keeps the frame that first import took - and a head that was all zero at import time stays
+  zero for the process's lifetime.
+* **The section-8 refresh is a different population.** It exists behind `PALMETTO_PLANE_REFRESH`/`PALMETTO_PLANE_REFRESH_TRACE`
+  and keeps a CPU shadow of every tracked texture, comparing all of it each submission (narrowed to the changed row band).
+  That is the right cost for the measured 512 B-65 KB title-written textures; the placed population the pair serves is
+  2-8 MiB a texture, and the measured arm runs without that switch.
+
+### 18.2 The design
+
+One bounded walk, riding the device hook that already drained the import, with two cheap change signals and a strict
+per-submission budget.
+
+| switch | effect |
+|---|---|
+| `PALMETTO_GPU_VIEW_POPULATE` | unset, empty, `0`, `off` or any unknown word: the tree before this increment - the one-shot import, the 16 MiB cap, no tracking, no hook call, no line. `on`, `1`, `yes`, `true` (case-insensitive): track every placed texture whose import resolved through the pair and re-copy subresource 0 when its pages changed. `on:<textures>:<bytes>` (or `on::<bytes>`): the same with either per-submission bound overridden (decimal or 0x hex; an unreadable field keeps its default). |
+| `PALMETTO_TEXTURE_IMPORT_MAX` | unchanged value switch: it still overrides the import cap. The recommended arm value while the walk is on is **67108864** (64 MiB), which is also the walk's default (below). |
+
+* **The import cap follows the population.** The pre-port cap is 16 MiB, sized to the measured title-written textures
+  ([texture_import.md](texture_import.md) section 1). The population the pair serves is the placed texture itself: a 4K
+  R8 subresource is 8,294,400 B, a 4K RGBA8 one 33,177,600 B, a 1440p R8 one 2,073,600 B. While the walk is on the cap's
+  default is `gpu_view_populate_import_cap` = 64 MiB, which admits the measured 4K texture and the 4K RGBA8 case with
+  room for another plane; `PALMETTO_TEXTURE_IMPORT_MAX` still overrides it in either mode. With the walk off the cap and
+  the import path are byte-for-byte the tree's.
+* **The tracked population is the pair's.** A texture joins the walk only when its import actually resolved its console VA
+  through the pair (`placed_source_pages_` is the paired CPU address) and the import succeeded. The walk is bounded like
+  the section-8 list: **16 textures and 128 MiB** of tracked subresources, one shim reference each for the process's
+  lifetime (the reference the pending list already holds), so the walk is safe against a title releasing a resource. A
+  texture the section-8 shadow walk already tracks is not tracked twice; its full-content compare subsumes the head
+  hash and one tracker holds the reference.
+* **Signal 1: the page-write hook.** The device arms the source span (`gpu_view_dirty_arm`) when a pair-resolved import
+  succeeds. In [xmem.cpp](../port/shims/xmem.cpp) the shim keeps, for the armed spans only, which physical page backing
+  (`section` + offset) is mapped at which address inside the span - indexed when the span is armed and kept current by
+  the mapping/unmapping paths. A page-list delivery (`rt::xmem::write_physical_pages`, the DirectStorage frame
+  destination) into such a backing marks the span dirty in one hash lookup; the guarded-view delivery marks by address.
+  The index is bounded at 8192 page views; past that the shim conservatively marks every armed span on a delivery (the
+  walk's budget bounds the re-copies) and says so once. This is the class of write the device cannot see otherwise: the
+  streamed frame arriving in the title's CPU reservation.
+* **Signal 2: the cheap head hash.** Each import records FNV-1a over the first 64 bytes of the subresource it copied. A
+  later submission re-hashes those bytes and re-copies when they differ - one cache line, no shadow. Two signals are
+  deliberately cheap; neither alone sees every write, and section 18.5 states the limit.
+* **One bounded re-copy a texture a submission.** The walk runs at the end of the import hook, round-robin over the
+  tracked textures, and spends at most **4 textures / 8 MiB** a submission by default (`on:<textures>:<bytes>` raises
+  either). A texture larger than the byte bound is deferred, never half-copied - the arm that wants the 4K RGBA8
+  population passes `on:2:33554432`. The re-copy is the whole subresource 0 through the same `cpu_copy` the import uses,
+  read directly from the paired CPU reservation; the head hash is updated only when the copy succeeded, and a refused
+  copy re-flags the span so the next submission retries it.
+* **The counters and the content line prove it.** At walk 1, 256 and every 4096th the device prints one
+  `GPU-view populate:` line with walked, submission, hashed, dirty-marked, changed, unchanged, re-copied (bytes),
+  deferred, unreadable and dropped counts, plus the shim's page-write mark count. A first successful pair-resolved
+  import also prints the first imported subresource's first 128x128 copy units (texels, or 4x4 blocks for a compressed
+  format): mean, min, max of the byte values and the non-black count - the line an arm reads to tell content from an
+  all-zero page. Both lines print only while the switch is on.
+* **Default path unchanged.** With `PALMETTO_GPU_VIEW_POPULATE` unset no plan is on, no span is armed, no page-write hook
+  is called (the shim's fast path is one atomic read), no shadow or list exists, the cap stays 16 MiB and no line
+  prints: the one-shot import is the tree's, byte for byte. A binary that links no xmem (the GPU tests) has null hooks
+  and therefore the default plan.
+
+### 18.3 Tests
+
+`port/test/xmem_test.cpp` (GPU-free) gained `test_gpu_view_populate_slice` and `test_gpu_view_populate_runtime`; the
+binary prints **`xmem_test: OK (609 checks)`** in the tree's build (the runtime half runs the same shim, real reserve-only
+64 KiB-page windows, real physical pages and the real page-list delivery hook).
+
+| check group | what it proves |
+|---|---|
+| switch and plan | unset/empty/`0`/`off`/an unknown word are off; `on`, `1`, `ON`, `yes`, `true` are on; `on:2:0x100000` sets both bounds; `on::4096` keeps the textures default and sets the bytes; an unreadable or zero field keeps its default; the default plan is 4 textures / 8 MiB / 64-byte head |
+| the budget | a subresource that fits is admitted; one that does not fit the bytes is deferred; the exact remainder admits the next; the texture bound stops further admissions; a subresource larger than the whole bound is deferred (never half-copied); a zero-byte subresource is refused |
+| the head hash | the FNV basis with no bytes and a null head; a change inside the window changes the hash; a change past the window does not; the same bytes hash the same |
+| the dirty-range table | a null, zero-byte or wrapping span is refused; arm/duplicate arm; span lookup inside and outside; mark before a span misses, inside flags it, a second mark is not a new mark; take-once-and-clear; a mark crossing adjacent spans flags both; the span bound and mark-all; forget drops the span and its flag; clear |
+| the report | one line names the walked/submission/hashed/dirty-marked/changed/re-copied counts; a null destination is a no-op |
+| the page-write hook through the shim | with the switch off the shim refuses to arm and nothing is marked; with it on an armed span is clean, a page-list delivery of a page the span maps marks it, the mark is consumed once and counted, a page mapped into the span after the arm is indexed and marked, a forgotten span has no verdict, and a walked-but-unspent verdict can be re-flagged |
+
+The device-side wiring is the section-8 pattern (a list under its own mutex, a round-robin walk, counters and a
+milestone report); it needs a boot to measure, which section 18.4 does.
+
+### 18.4 The arm
+
+One 180 s light arm (`-Who r83b -Tag r83b-populate2`) on the merged tree, binary
+`202EF29C055E45902144BC7CE5A65D4E889BD3E01D880AD65304E418D4F61DA2` (verified against the build before the run and recorded
+in the boot's `meta.txt`), with `PALMETTO_TEXTURE_IMPORT=1`, `PALMETTO_TEXTURE_IMPORT_MAX=67108864`,
+`PALMETTO_GPU_VIEW_PAIR=1`, `PALMETTO_GPU_VIEW_PAIR_TRACE=1`, `PALMETTO_GPU_VIEW_POPULATE=on` and the standard content
+environment (`PALMETTO_TITLE_CLASS0A_SIZE=1`, `PALMETTO_ARENA_MB=3072`, `PALMETTO_XG_LAYOUT=linear`,
+`PALMETTO_PRESENT_ATTEST=1`). Outputs are outside the repository
+(`D:\leonida-work\fsrstable\boot-r83b-populate2`: `meta.txt`, `stderr.log`, `summary_console.txt`; captures and
+readbacks in the sibling `capture-r83b-populate2` / `readback-r83b-populate2` directories).
+
+| measure | value |
+|---|---|
+| run | **ALIVE 180.3 s**, killed by the timeout as usual, **0 exceptions**, 175,262 D3D12 calls recorded |
+| state | init 3 / loading 2 / **session 3** from 124 s to the stop, front-end manager up at 178 s - the session-3 wall of section 3.3 |
+| the pair, recorded | **1 pair**: GPU view `0x1dbeee50000` of the CPU reservation `0x1d5eee50000`, both `0x600000000` B, contiguous - the measured shape of section 11.1 |
+| the walk's arm line | `PALMETTO_GPU_VIEW_POPULATE=on: ... at most 4 texture(s) / 8388608 B a submission (the import cap is 67108864 B while the walk is on)` |
+| the import cap | the `PALMETTO_TEXTURE_IMPORT_MAX=67108864` override line printed, naming the 64 MiB walk default |
+| pair resolutions | **8 printed** (the log's bounded first eight): three 4K `8294400 B` and five 1440p `2073600 B` placed textures resolved from their console VA to the same offset in the paired CPU reservation - e.g. console `0x1e03de50000` -> CPU `0x1da3de50000` |
+| **pair imports** | **0**: the boot's only import lines are the two 64 B / 2x2 title-written atlases of the rank-4 population. No `first imported subresource ...` line and no `GPU-view populate:` report line printed - the walk had **0 tracked textures** |
+| populate counters | **0 re-copied, 0 bytes, 0 dirty-marked, 0 page-write marks** (the shim's mark counter was never polled because no texture joined the walk) |
+| the import's other answers | 32 all-zero-head waits, 24 give-ups after 512 attempts, 0 cap refusals - **every printed VA is outside the pair window**; both the wait and give-up lines are logged with per-class bounds (32 / 24) that were exhausted, so this log does not say which gate the eight pair-resolved textures stopped at |
+| captures / readbacks | 12 captures, each mean rgb **0 0 0**; 4 readback samples: two mean `0 0 0` (0/16,384 non-black) and two the write control `51 102 204` (16,384/16,384 non-black) |
+
+**The verdict is a measured readiness negative for the population half, and the measurement names why.** The switch,
+the 64 MiB cap, the pair resolution and the bounded walk are all live, but the population the walk serves never forms in
+the window: a pair-resolved placed texture resolves its address and then does not pass the import's committed-content
+gates, so `placed_imported_` never becomes true for it and the walk has nothing to track. Zero re-copies and zero
+page-write marks are therefore the correct answer for this population, not a failure of the mechanism; and the
+first-import content line is absent rather than all-zero, because no pair-resolved subresource was imported at all.
+
+The next increment is therefore **not** the shadow compare of section 8 yet - there is no imported image to keep
+current. It is the import gate for this population: instrument the two outcomes separately for pair-resolved textures
+(committed bytes but an all-zero head vs uncommitted pages) with their own bounded counters and lines, then, if the
+pages are committed, admit an all-zero head under `PALMETTO_GPU_VIEW_POPULATE` (import the zeros and let the walk refresh
+them when the fill arrives - the walk's first real population), or, if the pages are never committed, measure the
+slot-31 page-mapping path for mappings into the pair's CPU half (section 11.4's 0-page counter was the same signal).
+The falsifier for this increment stands: a boot where a pair-resolved placed texture imports (a pair import line or the
+first-import content line appears) and the walk then reports tracked > 0 with a re-copy or a page-write mark. If such a
+boot's content line is all-zero or the re-copy count stays 0 while the title demonstrably writes those pages, the
+head-hash window is too small for this population and the section-8 shadow compare becomes the next increment.
+
+### 18.5 Limits and the falsifier
+
+* **The cheap signals cannot see every write.** A direct title store into the mapped CPU view is not intercepted by the
+  page-write hook (that would need the guard-page or native write-fault tracker, whose per-write cost the measurements in
+  [peer_port_movie.md](peer_port_movie.md) section 8.5 bound); the head hash sees only the first 64 bytes. A write past
+  the head that never passes through the shim's delivery paths is caught only if `PALMETTO_PLANE_REFRESH` is also on
+  (its shadow compare), and with neither the walk keeps the old bytes. The falsifier is a boot where the paired pages
+  demonstrably change at a non-head offset and the image does not: then the head hash's window is too small for this
+  population and the next increment is the shadow compare (section 8) applied to pair-resolved textures.
+* **The re-copy budget defers rather than narrows.** The walk copies the whole subresource 0, like the import; without a
+  shadow it cannot narrow to the changed rows. A frame that rewrote every tracked texture would spend at most the budget
+  a submission and defer the rest round-robin; the falsifier is a boot where the deferred count is not zero for long and
+  the sampled image is visibly a frame behind.
+* **The page-write index is bounded.** Past 8192 page views the shim marks every armed span on a delivery, which can
+  re-copy more than changed. The counters name it (the shim's one-time line and the walk's dirty-marked count); the
+  bound is far above the measured page population (a 4K RGBA8 span is 508 pages).
+* **Subresource 0 only.** The import already takes subresource 0 only (the title's linear subresource order is
+  unmeasured, [texture_import.md](texture_import.md) section 5); the walk keeps that boundary. A multi-subresource placed
+  texture is out of the population.
+* **The arm's population is the pair's, which the measured boot showed is small.** The pairing boot resolved placed
+  textures through the pair only after the first window's committed-heap placements; the walk tracks whatever resolves
+  and prints zero counts when nothing does. A boot with 0 tracked textures is a measured negative, not a failure of the
+  mechanism.
+
+### 18.6 Cross-check against the peers (reference only, no code copied)
+
+The same peer mechanisms section 11.6 names are the evidence for the class: XCL's `title_textures` re-uploads a placed
+texture before the next execute when the CPU wrote its pages and skips on an unchanged content hash; Five Star's
+reservation pair reads the CPU view of the same pages; the peers' refresh workers hash what they cannot watch. This
+increment's difference is that our one-shot import already exists and the pair already names the source, so the
+population half only needs a cheap change signal, a bounded budget and the shim's page-write hook - no second shadow,
+no worker thread, no whole-texture detile. No peer code was read for this increment beyond sections 2.2 and 8.6-8.7 of
+this page.
+
+### 18.7 Attribution and uncommitted files
+
+This increment was implemented from this project's own measurements and boot logs (section 20.31's pairing boot and
+section 11.4's pair arm). The peer projects named in sections 1 and 11.6 remain the evidence for the mechanism class and
+their licences apply to their own trees; no code was copied from them. The `NOTICE.md` row section 11.7 owes the lead
+covers this increment too (the same two projects, the same commits).
+
+Implementation: [xmem.h](../port/shims/xmem.h), [xmem.cpp](../port/shims/xmem.cpp),
+[d3d12_vulkan_device.cpp](../port/shims/d3d12_vulkan_device.cpp), one row in
+[opt_in_switches.h](../port/src/opt_in_switches.h). Tests: [xmem_test.cpp](../port/test/xmem_test.cpp) and the
+switch registry's count constants in [opt_in_switches_test.cpp](../port/test/opt_in_switches_test.cpp). Docs: this page.
+Nothing else is touched: `d3d12_xs_device.cpp`, `main.cpp`, `appnotify.cpp`, `vulkan_replay.h`, `vulkan_backend.h`,
+[NOTICE.md](../NOTICE.md), [docs/README.md](README.md) and the CMake files are unchanged by this increment. No git
+write was made and no peer code is in the tree.
+

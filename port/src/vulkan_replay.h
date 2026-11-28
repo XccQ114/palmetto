@@ -35,6 +35,7 @@
 #include "indirect_graphics_replay_readiness.h"
 #include "depth24.h"
 #include "gfx10_descriptors.h"
+#include "sampled_content.h"  // docs/frame_capture.md section 10: the sampled-content fallback's pure half
 #include "uav_clear.h"
 #include "upscale_standin.h"
 
@@ -1193,6 +1194,29 @@ struct SampledTable {
     SampledKey buffer_key[8];
 };
 
+// PALMETTO_SAMPLED_CONTENT (docs/frame_capture.md section 10): one fetched T# the device's binder saw and, when it had
+// no created resource, the fallback's decision. The caller supplies a bounded array; the device only writes entries.
+inline constexpr std::uint32_t max_sampled_content_report = 8;
+struct SampledContentBind {
+    std::uint32_t slot = 0;         // the T# window's byte offset in the published matrix block
+    std::uint64_t title_va = 0;     // the image address the T# names
+    std::uint32_t format = 0;       // GFX10 format code
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint64_t bytes = 0;        // the row-major bytes the fallback needed (0 when refused before sizing)
+    bool created_resource = false;  // the shim's own binder found a title-placed resource for this T#
+    bool bound = false;             // set 0 holds a layer image for this T# after the binder ran
+    bool cached = false;            // the fallback's bounded cache already held this address
+    const char* why = "";           // the refusal, when !bound
+};
+struct SampledContentReport {
+    std::uint32_t count = 0;
+    std::uint64_t block_va = 0;       // the published block's arena VA (the s8 table slot 0 V#'s base)
+    std::uint64_t block_bytes = 0;    // the block's declared byte range
+    std::uint32_t matrix_words[4]{};  // the block's slot-0 V# words
+    SampledContentBind entry[max_sampled_content_report];
+};
+
 struct ReplayFunctions {
     // Set 0 for the pipelines that declare one (their own `bindless_set` is only the marker): the device's current
     // generation of it, which a flush may have replaced since the pipeline was made. Null: the pipeline's.
@@ -1223,8 +1247,11 @@ struct ReplayFunctions {
     // readable host memory, is too large, or the cache is full.
     std::function<bool(std::uint64_t va, std::uint64_t bytes, std::uint64_t& arena_address)> stage_title_span;
     // Diagnostic (docs/frame_capture.md, the colour path): bind layer images for the T#s a shader fetches itself out of its
-    // published matrix block (PALMETTO_TEXTURE_BIND_FETCHED). Set by the shim; opt-in only.
-    std::function<void(std::uint64_t table_va)> bind_fetched_textures;
+    // published matrix block (PALMETTO_TEXTURE_BIND_FETCHED) and, with PALMETTO_SAMPLED_CONTENT, build a committed layer
+    // image from the title's host-readable pages for a fetched T# with no created resource (section 10). `report`, when
+    // not null, receives one bounded entry per fetched T# and the fallback's decision; the device never allocates. Set by
+    // the shim; opt-in only.
+    std::function<void(std::uint64_t table_va, SampledContentReport* report)> bind_fetched_textures;
     // Optional; a list that needs a missing one is rejected with ReplayResult::unsupported.
     PFN_vkCmdPipelineBarrier2 pipeline_barrier2 = nullptr;  // enhanced barriers
     VkPipelineStageFlags2 queue_stages = 0;
@@ -1723,6 +1750,75 @@ inline void print_matrix_slot(const ReplayFunctions& vk, std::uint64_t heap_base
                      words[0], words[1], words[2], words[3]);
     }
 }
+// PALMETTO_SAMPLED_CONTENT_LOG (docs/frame_capture.md section 10): one armed display draw's fetched sampled inputs. The
+// device's binder reports every T# it saw in the published matrix block (address, format, extent, byte size, and
+// whether set 0 now holds a layer image for it); the block's own leading dwords are read here through the existing
+// arena hook, because the binder reports only the T#s. "the shader's fetched V# scalar words" are the block's first
+// eight dwords (matrix A at +0) and the eight at +0x40 (matrix B), the two matrices the compose module reads. Bounded
+// to eight draws and the report's eight entries; off unless PALMETTO_SAMPLED_CONTENT_LOG is set.
+inline void print_sampled_content(const ReplayFunctions& vk, std::uint64_t draw_index, const SampledContentReport& report) {
+    {
+        static std::mutex mutex;
+        static unsigned printed = 0;
+        const std::lock_guard lock(mutex);
+        if (printed >= 8) return;
+        ++printed;
+    }
+    if (!report.block_va) {
+        std::fprintf(stderr,
+                     "[rt] replay: sampled content: draw %llu: the binder reported no published matrix block\n",
+                     static_cast<unsigned long long>(draw_index));
+        return;
+    }
+    std::fprintf(stderr,
+                 "[rt] replay: sampled content: draw %llu: published block arena VA 0x%llx + %llu B; slot-0 V# words "
+                 "%08x %08x %08x %08x\n",
+                 static_cast<unsigned long long>(draw_index), static_cast<unsigned long long>(report.block_va),
+                 static_cast<unsigned long long>(report.block_bytes), report.matrix_words[0], report.matrix_words[1],
+                 report.matrix_words[2], report.matrix_words[3]);
+    if (vk.read_device_memory) {
+        std::uint8_t block[0x60] = {};
+        std::uint32_t got = 0;
+        const std::uint32_t want = static_cast<std::uint32_t>(std::min<std::uint64_t>(report.block_bytes, sizeof(block)));
+        if (want && vk.read_device_memory(vk.heap_base + report.block_va, want, block, got) && got >= 4) {
+            std::fprintf(stderr, "[rt] replay: sampled content: matrix A (block + 0x00):");
+            const std::uint32_t dwords = std::min<std::uint32_t>(got / 4, 8);
+            for (std::uint32_t w = 0; w < dwords; ++w) {
+                std::uint32_t value = 0;
+                std::memcpy(&value, block + std::size_t(w) * 4, sizeof(value));
+                std::fprintf(stderr, " %08x", value);
+            }
+            if (got >= 0x44) {
+                std::fprintf(stderr, "; matrix B (block + 0x40):");
+                for (std::uint32_t w = 0; w < 8; ++w) {
+                    std::uint32_t value = 0;
+                    std::memcpy(&value, block + 0x40 + std::size_t(w) * 4, sizeof(value));
+                    std::fprintf(stderr, " %08x", value);
+                }
+            }
+            std::fprintf(stderr, "\n");
+        } else {
+            std::fprintf(stderr, "[rt] replay: sampled content: the published block is not readable through the arena\n");
+        }
+    }
+    if (!report.count) {
+        std::fprintf(stderr, "[rt] replay: sampled content: draw %llu: the binder found no fetched T# in the block\n",
+                     static_cast<unsigned long long>(draw_index));
+        return;
+    }
+    for (std::uint32_t k = 0; k < report.count && k < max_sampled_content_report; ++k) {
+        const SampledContentBind& entry = report.entry[k];
+        const char* state = entry.bound ? (entry.created_resource ? "BOUND (title-placed resource)"
+                                        : entry.cached       ? "BOUND (fallback cache hit)"
+                                                             : "BOUND (fallback, built from the pages)")
+                                        : "NOT BOUND";
+        std::fprintf(stderr,
+                     "[rt] replay: sampled content: T# block + 0x%x title VA 0x%llx format %u %ux%u bytes %llu: %s%s%s\n",
+                     entry.slot, static_cast<unsigned long long>(entry.title_va), entry.format, entry.width, entry.height,
+                     static_cast<unsigned long long>(entry.bytes), state,
+                     (!entry.bound && entry.why && *entry.why) ? ": " : "", entry.why ? entry.why : "");
+    }
+}
 
 // The vertex path (docs/vertex_path.md): PALMETTO_VERTEX_PATH=1 dumps the armed draw's shader-corpus identity, the input
 // layout bound to the Vulkan pipeline, the raw vertex/index bytes and the constants, so the translated vertex shader's
@@ -1761,6 +1857,28 @@ inline bool bind_fetched_enabled() {
         const char* value = std::getenv("PALMETTO_TEXTURE_BIND_FETCHED");
         return value && *value && value[0] != 48 && value[0] != 110;
     }();
+    return on;
+}
+
+// The sampled-content fallback's switch (docs/frame_capture.md section 10): PALMETTO_SAMPLED_CONTENT=1 has the shim
+// build a committed layer image from the title's host-readable pages for a fetched T# with no created resource, once
+// per console address (bounded cache). Off by default: unset, empty, "0..." and "n..." stay off. Pure parse;
+// frame_dump_test pins it.
+inline bool sampled_content_enabled_from(const char* value) {
+    return value && *value && value[0] != '0' && value[0] != 'n';
+}
+inline bool sampled_content_enabled() {
+    static const bool on = sampled_content_enabled_from(std::getenv("PALMETTO_SAMPLED_CONTENT"));
+    return on;
+}
+// PALMETTO_SAMPLED_CONTENT_LOG=1 prints the armed display draw's fetched T# addresses, dimensions, bound state and the
+// shader's fetched V# scalar words, so the next arm can see whether the compose shader's inputs are non-zero. Off by
+// default; bounded to eight draws.
+inline bool sampled_content_log_enabled_from(const char* value) {
+    return value && *value && value[0] != '0' && value[0] != 'n';
+}
+inline bool sampled_content_log_enabled() {
+    static const bool on = sampled_content_log_enabled_from(std::getenv("PALMETTO_SAMPLED_CONTENT_LOG"));
     return on;
 }
 
@@ -4061,13 +4179,23 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
                                  static_cast<unsigned long long>(draw.pipeline));
             }
         }
-        // Diagnostic (docs/frame_capture.md, the colour path): the compose pass pixel shader fetches T# descriptors
-        // itself out of its published matrix block; bind a layer image for each T# that names a title-placed resource.
-        // Opt-in and read-only otherwise (the shim only adds set-0 registrations).
-        if (frame_dump::bind_fetched_enabled() && vk.bind_fetched_textures && draw.user_data[8] &&
-            frame_dump::readback_armed_at(seen)) {
+        // Diagnostic (docs/frame_capture.md, the colour path and section 10): the compose pass pixel shader fetches T#
+        // descriptors itself out of its published matrix block; bind a layer image for each T# that names a title-placed
+        // resource (PALMETTO_TEXTURE_BIND_FETCHED) and, with PALMETTO_SAMPLED_CONTENT, build one from the title's
+        // host-readable pages when no resource exists. PALMETTO_SAMPLED_CONTENT_LOG asks for the bounded per-draw report
+        // and also arms the binder on a content-window draw that the readback list did not name, so a long boot can read
+        // the armed draw's fetched inputs. The shim only adds set-0 registrations; the report is filled, never allocated.
+        const bool sampled_content_log =
+            frame_dump::sampled_content_log_enabled() && draw.user_data[8] != 0 &&
+            (frame_dump::readback_armed_at(seen) || (vk.title_import_capture && vk.title_import_capture()));
+        if ((frame_dump::bind_fetched_enabled() || frame_dump::sampled_content_enabled()) && vk.bind_fetched_textures &&
+            draw.user_data[8] && (frame_dump::readback_armed_at(seen) || sampled_content_log)) {
             const std::uint64_t table_title = std::uint64_t(draw.user_data[0]) | (std::uint64_t(draw.user_data[1]) << 32);
-            if (table_title) vk.bind_fetched_textures(table_title);
+            if (table_title) {
+                SampledContentReport report;
+                vk.bind_fetched_textures(table_title, sampled_content_log ? &report : nullptr);
+                if (sampled_content_log) frame_dump::print_sampled_content(vk, seen, report);
+            }
         }
 // Diagnostic (docs/vertex_path.md): the vertex path of the armed draw. Prints the shader-corpus identity the PSO
         // resolved, the input layout bound to the Vulkan pipeline, the raw vertex and index bytes the draw reads (through

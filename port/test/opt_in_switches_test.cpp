@@ -255,7 +255,7 @@ int parser_semantics_case() {
 
 int table_shape_case() {
     current_case = "table shape";
-    CHECK(kSwitchCount == 314);
+    CHECK(kSwitchCount == 320);
     CHECK(kNotSwitchCount == 1);
     CHECK(kScanRootCount == 2);
     std::set<std::string> names;
@@ -283,14 +283,14 @@ int kind_census_case() {
         if (kSwitches[i].wired) ++wired;
     }
     CHECK(counts[static_cast<std::size_t>(Kind::exact_one)] == 42);
-    CHECK(counts[static_cast<std::size_t>(Kind::switch_on)] == 90);
+    CHECK(counts[static_cast<std::size_t>(Kind::switch_on)] == 94);
     CHECK(counts[static_cast<std::size_t>(Kind::text_switch)] == 6);
-    CHECK(counts[static_cast<std::size_t>(Kind::any_set)] == 83);
-    CHECK(counts[static_cast<std::size_t>(Kind::value_int)] == 50);
+    CHECK(counts[static_cast<std::size_t>(Kind::any_set)] == 84);
+    CHECK(counts[static_cast<std::size_t>(Kind::value_int)] == 51);
     CHECK(counts[static_cast<std::size_t>(Kind::value_string)] == 40);
     CHECK(counts[static_cast<std::size_t>(Kind::disable_value)] == 3);
     CHECK(counts[0] + counts[1] + counts[2] + counts[3] + counts[4] + counts[5] + counts[6] == kSwitchCount);
-    CHECK(wired == 312);
+    CHECK(wired == 318);
     return 0;
 }
 

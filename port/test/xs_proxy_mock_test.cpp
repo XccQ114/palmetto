@@ -43,6 +43,9 @@
 // The cross-list memory wait's pure policy (port/src/memory_wait_holds.h): the switch values, the measured comparison,
 // the hold records and the segment plan. The runtime user is shims/d3d12_xs_device.cpp; these checks pin it GPU-free.
 #include "../src/memory_wait_holds.h"
+// The slot-70 address texture view's pure half (docs/device_slot70.md section 14): the record decoder, the format
+// footprints, subresource 0 and every refusal name the proxy branch reports.
+#include "../src/console_slot70_view.h"
 
 #include <d3d12.h>
 #include <windows.h>
@@ -1813,6 +1816,7 @@ int run_env_slots(bool valid) {
         EXPECT(SetEnvironmentVariableA("PALMETTO_SLOT70_PUBLISH", "0") != FALSE);
         EXPECT(SetEnvironmentVariableA("PALMETTO_SLOT70_CENSUS", "0") != FALSE);
         EXPECT(SetEnvironmentVariableA("PALMETTO_SLOT70_PAIR", "0") != FALSE);
+        EXPECT(SetEnvironmentVariableA("PALMETTO_SLOT70_TEXVIEW", "0") != FALSE);
         D3D12_RESOURCE_DESC slot70_desc{};
         slot70_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         slot70_desc.Width = 0x80;
@@ -3201,6 +3205,10 @@ int check_slot70_console_view() {
             texture_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             texture_desc.SampleDesc.Count = 1;
             alignas(32) std::uint32_t texture_dest[8] = {};
+            // The address at +0x28 is zeroed, so this record is not a decodable address view: PALMETTO_SLOT70_TEXVIEW
+            // keeps the measured refusal here (the view's hand-off is check_slot70_texture_view below).
+            const std::uint64_t no_address = 0;
+            std::memcpy(matrix_record + 0x28, &no_address, sizeof(no_address));
             EXPECT(hr_of(raw(device, 70, word(&texture_desc), word(matrix_record), word(texture_dest))) == E_NOTIMPL);
             EXPECT(texture_dest[0] == 0 && texture_dest[1] == 0 && texture_dest[2] == 0 && texture_dest[3] == 0);
         }
@@ -3214,6 +3222,308 @@ int check_slot70_console_view() {
                 "the MATRIX V# only for the exact measured shape and only when its full declared range fits the slot-133 "
                 "placement; changed fields, empty/unplaced/out-of-range blocks and texture-shaped records refuse without "
                 "writing a descriptor\n", g_label);
+    return 0;
+}
+
+// ---- 13b. Console slot 70: the address texture view (docs/device_slot70.md section 14) ----
+//
+// Two halves are covered GPU-free. The pure header (port/src/console_slot70_view.h) decodes the measured record, computes
+// subresource 0 and names every refusal; the proxy branch in d3d12_xs_device.cpp owns the runtime decisions. The Vulkan
+// layer is not linked here, so the slot-133 placed-resource handler and the real device are recorders: the creating
+// handler returns a mock resource, and the real CreateShaderResourceView records the layer-T# publication.
+namespace {
+
+namespace slot70v = palmetto::slot70view;
+
+// The creating handler's answers, recorded for the assertions (the layer implementation is a Vulkan committed texture).
+struct Slot70CreationRecorder {
+    unsigned calls = 0;
+    std::uint64_t va = 0;
+    D3D12_RESOURCE_DESC desc{};
+    HRESULT answer = S_OK;
+    ID3D12Resource* make = nullptr;
+};
+Slot70CreationRecorder g_slot70_creation;
+
+HRESULT record_slot70_creation(ID3D12Device*, void* va, const D3D12_RESOURCE_DESC& desc, std::uint32_t,
+                               REFIID, void** out) {
+    ++g_slot70_creation.calls;
+    g_slot70_creation.va = reinterpret_cast<std::uint64_t>(va);
+    g_slot70_creation.desc = desc;
+    if (!out) return E_POINTER;
+    *out = g_slot70_creation.make;
+    return g_slot70_creation.answer;
+}
+
+D3D12_RESOURCE_DESC slot70_texture_desc(DXGI_FORMAT format, UINT64 width, UINT height, UINT16 array, UINT16 mips,
+                                        D3D12_RESOURCE_DIMENSION dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = dimension;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = array;
+    desc.MipLevels = mips;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    return desc;
+}
+
+// The measured record layout: the desktop SRV description's first fields at +0x00/+0x04/+0x08, the console address at
+// +0x28 and the +0x3C flag. Only +0x08 and +0x28 are required by the decoder.
+void slot70_make_record(std::uint8_t record[0x40], std::uint64_t address, std::uint32_t mapping = 0x1688) {
+    std::memset(record, 0, 0x40);
+    const std::uint32_t view_format = static_cast<std::uint32_t>(DXGI_FORMAT_R8_UNORM);
+    const std::uint32_t view_dimension = static_cast<std::uint32_t>(D3D12_SRV_DIMENSION_TEXTURE2D);
+    const std::int32_t flag = 3;
+    std::memcpy(record + slot70v::kFormatOffset, &view_format, sizeof(view_format));
+    std::memcpy(record + slot70v::kDimensionOffset, &view_dimension, sizeof(view_dimension));
+    std::memcpy(record + slot70v::kMappingOffset, &mapping, sizeof(mapping));
+    std::memcpy(record + slot70v::kAddressOffset, &address, sizeof(address));
+    std::memcpy(record + slot70v::kFlagOffset, &flag, sizeof(flag));
+}
+
+// The pure half: the record offsets, the seven measured formats and their payloads, and every refusal the plan can name.
+int slot70_view_decoder() {
+    std::uint8_t record[0x40] = {};
+    const std::uint64_t address = 0x0000022402B00000ull;
+    slot70_make_record(record, address);
+
+    slot70v::AddressView view{};
+    EXPECT(slot70v::decode_address_view(record, sizeof(record), view));
+    EXPECT(view.address == address && view.mapping == 0x1688 && view.format == DXGI_FORMAT_R8_UNORM &&
+           view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D && view.flag == 3);
+    EXPECT(!slot70v::decode_address_view(record, slot70v::kRecordBytes - 1, view));
+    EXPECT(!slot70v::decode_address_view(nullptr, slot70v::kRecordBytes, view));
+
+    std::uint8_t bad[0x40] = {};
+    const std::uint64_t zero = 0;
+    std::memcpy(bad + slot70v::kAddressOffset, &zero, sizeof(zero));
+    EXPECT(!slot70v::decode_address_view(bad, sizeof(bad), view));
+    const std::uint64_t past = std::uint64_t{1} << 48;
+    slot70_make_record(bad, past);
+    EXPECT(!slot70v::decode_address_view(bad, sizeof(bad), view));
+    slot70_make_record(bad, 0x1000, 0);
+    EXPECT(!slot70v::decode_address_view(bad, sizeof(bad), view));
+
+    const DXGI_FORMAT measured[] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                                    DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8_UNORM,
+                                    DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_R9G9B9E5_SHAREDEXP};
+    for (const DXGI_FORMAT format : measured) {
+        slot70v::FormatFootprint footprint{};
+        EXPECT(slot70v::console_footprint(format, footprint));
+    }
+    slot70v::FormatFootprint unmodelled{};
+    EXPECT(!slot70v::console_footprint(DXGI_FORMAT_R16G16B16A16_FLOAT, unmodelled));
+
+    slot70v::Plan plan{};
+    const auto answer = [&](const D3D12_RESOURCE_DESC& desc, std::uint64_t cap) {
+        return slot70v::plan_view(desc, record, sizeof(record), cap, plan);
+    };
+    const auto fitted = [&](const D3D12_RESOURCE_DESC& desc) {
+        return slot70v::plan_view(desc, record, sizeof(record), slot70v::kDefaultMaxBytes, plan) == slot70v::Refusal::none;
+    };
+    // The measured payloads, by content correlation: 6 and 12 dwords for the 6- and 12-slice 1x1 textures, 32,768 B for
+    // the 256x128 R8 atlas, 3,686,400 B for the 1280x720 R9G9B9E5 one and 36,864 B for the 7-mip 128x72 R32_FLOAT mip 0.
+    EXPECT(fitted(slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 0x100, 0x80, 1, 1)) && plan.bytes == 32768 && plan.rows == 128 &&
+           plan.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D);
+    EXPECT(fitted(slot70_texture_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 6, 1)) && plan.bytes == 24 &&
+           plan.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY && plan.srv.Texture2DArray.ArraySize == 6);
+    EXPECT(fitted(slot70_texture_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 12, 1)) && plan.bytes == 48);
+    EXPECT(fitted(slot70_texture_desc(DXGI_FORMAT_A8_UNORM, 128, 1, 1, 1)) && plan.bytes == 128);
+    EXPECT(fitted(slot70_texture_desc(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1280, 720, 1, 1)) && plan.bytes == 3686400);
+    EXPECT(fitted(slot70_texture_desc(DXGI_FORMAT_R32_FLOAT, 128, 72, 1, 7)) && plan.bytes == 128 * 72 * 4);
+    EXPECT(fitted(slot70_texture_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1, 1, 1, D3D12_RESOURCE_DIMENSION_TEXTURE1D)) &&
+           plan.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D);
+    EXPECT(fitted(slot70_texture_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1, 2, 1, D3D12_RESOURCE_DIMENSION_TEXTURE1D)) &&
+           plan.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1DARRAY);
+    EXPECT(fitted(slot70_texture_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 4, 1, D3D12_RESOURCE_DIMENSION_TEXTURE3D)) &&
+           plan.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D);
+    // The committed stand-in is normalized: the console layout marker and flags are not a PC creation.
+    EXPECT(plan.host.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && plan.host.Flags == D3D12_RESOURCE_FLAG_NONE &&
+           plan.host.SampleDesc.Count == 1);
+
+    // The refusal set, each by its own name.
+    EXPECT(slot70v::plan_view(slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 1), nullptr, 0, slot70v::kDefaultMaxBytes,
+                              plan) == slot70v::Refusal::record_unreadable);
+    std::uint8_t short_record[0x20] = {};
+    EXPECT(slot70v::plan_view(slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 1), short_record, sizeof(short_record),
+                              slot70v::kDefaultMaxBytes, plan) == slot70v::Refusal::record_unreadable);
+    std::uint8_t no_address[0x40] = {};
+    EXPECT(slot70v::plan_view(slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 1), no_address, sizeof(no_address),
+                              slot70v::kDefaultMaxBytes, plan) == slot70v::Refusal::address_missing);
+    slot70_make_record(no_address, 0x1000, 0);
+    EXPECT(slot70v::plan_view(slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 1), no_address, sizeof(no_address),
+                              slot70v::kDefaultMaxBytes, plan) == slot70v::Refusal::mapping_invalid);
+    EXPECT(slot70v::plan_view(slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 1, D3D12_RESOURCE_DIMENSION_BUFFER),
+                              record, sizeof(record), slot70v::kDefaultMaxBytes, plan) ==
+           slot70v::Refusal::dimension_unsupported);
+    EXPECT(slot70v::plan_view(slot70_texture_desc(DXGI_FORMAT_R16G16B16A16_FLOAT, 4, 4, 1, 1), record, sizeof(record),
+                              slot70v::kDefaultMaxBytes, plan) == slot70v::Refusal::format_unsupported);
+    D3D12_RESOURCE_DESC swizzled = slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 1);
+    swizzled.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x101);
+    EXPECT(slot70v::plan_view(swizzled, record, sizeof(record), slot70v::kDefaultMaxBytes, plan) ==
+           slot70v::Refusal::layout_not_linear);
+    D3D12_RESOURCE_DESC multisampled = slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 1);
+    multisampled.SampleDesc.Count = 2;
+    EXPECT(slot70v::plan_view(multisampled, record, sizeof(record), slot70v::kDefaultMaxBytes, plan) ==
+           slot70v::Refusal::samples_unsupported);
+    for (const D3D12_RESOURCE_FLAGS flags : {D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                             D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE}) {
+        D3D12_RESOURCE_DESC written = slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 1);
+        written.Flags = flags;
+        EXPECT(slot70v::plan_view(written, record, sizeof(record), slot70v::kDefaultMaxBytes, plan) ==
+               slot70v::Refusal::flags_gpu_written);
+    }
+    EXPECT(!slot70v::read_only_texture(slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 1,
+                                                           D3D12_RESOURCE_DIMENSION_BUFFER)));
+    EXPECT(slot70v::linear_layout(0) && slot70v::linear_layout(1) && slot70v::linear_layout(0x100));
+    EXPECT(!slot70v::linear_layout(0x101));
+    D3D12_RESOURCE_DESC empty = slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 0, 4, 1, 1);
+    EXPECT(slot70v::plan_view(empty, record, sizeof(record), slot70v::kDefaultMaxBytes, plan) ==
+           slot70v::Refusal::extent_unsupported);
+    empty = slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 0, 1, 1);
+    EXPECT(slot70v::plan_view(empty, record, sizeof(record), slot70v::kDefaultMaxBytes, plan) ==
+           slot70v::Refusal::extent_unsupported);
+    empty = slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 0, 1);
+    EXPECT(slot70v::plan_view(empty, record, sizeof(record), slot70v::kDefaultMaxBytes, plan) ==
+           slot70v::Refusal::extent_unsupported);
+    empty = slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 0);
+    EXPECT(slot70v::plan_view(empty, record, sizeof(record), slot70v::kDefaultMaxBytes, plan) ==
+           slot70v::Refusal::extent_unsupported);
+    empty = slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 4, 4, 1, 1, D3D12_RESOURCE_DIMENSION_TEXTURE1D);
+    empty.Height = 2;
+    EXPECT(slot70v::plan_view(empty, record, sizeof(record), slot70v::kDefaultMaxBytes, plan) ==
+           slot70v::Refusal::extent_unsupported);
+    // The per-texture cap: the default (64 MiB) and a lowered value both refuse the payload they cannot hold.
+    EXPECT(answer(slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 0x100, 0x80, 1, 1), 1024) == slot70v::Refusal::payload_over_cap);
+    EXPECT(answer(slot70_texture_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 0x4000, 0x4000, 1, 1), slot70v::kDefaultMaxBytes) ==
+           slot70v::Refusal::payload_over_cap);
+    // The runtime half of the bound.
+    EXPECT(slot70v::check_readable(0, 32) == slot70v::Refusal::address_unreadable);
+    EXPECT(slot70v::check_readable(16, 32) == slot70v::Refusal::count_size_mismatch);
+    EXPECT(slot70v::check_readable(32, 32) == slot70v::Refusal::none);
+    // Every refusal has a name (the log's last field).
+    for (unsigned reason = 0; reason <= static_cast<unsigned>(slot70v::Refusal::handler_missing); ++reason)
+        EXPECT(std::strlen(slot70v::refusal_name(static_cast<slot70v::Refusal>(reason))) > 0);
+    return 0;
+}
+
+}  // namespace
+
+int check_slot70_texture_view() {
+    EXPECT(slot70_view_decoder() == 0);
+    Mock* mock = nullptr;
+    void* device = make_device(mock, 11, true);
+    EXPECT(device);
+    xs::reset_device_proxy_stats();
+
+    // A readable title-memory stand-in: the record's +0x28 address names it, and the described subresource (256x128 R8)
+    // fits it. The bytes are synthetic, never game data.
+    static std::uint8_t pages[0x100 * 0x80];
+    for (std::size_t i = 0; i < sizeof(pages); ++i) pages[i] = static_cast<std::uint8_t>(i * 7u + 1u);
+    D3D12_RESOURCE_DESC publication = slot70_texture_desc(DXGI_FORMAT_R8_UNORM, 0x100, 0x80, 1, 1);
+    std::uint8_t record[0x40] = {};
+    const std::uint64_t address = reinterpret_cast<std::uint64_t>(pages);
+    slot70_make_record(record, address);
+    alignas(32) std::uint32_t destination[8] = {};
+
+    // 1. Without a creating handler the make path is a named refusal: nothing is created and the destination is untouched.
+    xs::set_placed_at_va_handler(nullptr);
+    g_slot70_creation = {};
+    EXPECT(hr_of(raw(device, 70, word(&publication), word(record), word(destination))) == E_NOTIMPL);
+    EXPECT(destination[0] == 0 && destination[1] == 0 && destination[2] == 0 && destination[3] == 0);
+    EXPECT(mock->srv_calls == 0 && g_slot70_creation.calls == 0);
+
+    // 2. The described committed texture is made at the record's address, filled through WriteToSubresource and published
+    //    by the real CreateShaderResourceView (the mock writes its marker at the title destination).
+    Mock* const made = new_mock(Kind::resource);
+    made->refs = 1;
+    g_slot70_creation.make = reinterpret_cast<ID3D12Resource*>(made);
+    g_slot70_creation.answer = S_OK;
+    xs::set_placed_at_va_handler(record_slot70_creation);
+    EXPECT(hr_of(raw(device, 70, word(&publication), word(record), word(destination))) == S_OK);
+    EXPECT(g_slot70_creation.calls == 1 && g_slot70_creation.va == address);
+    EXPECT(g_slot70_creation.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+           g_slot70_creation.desc.Width == 0x100 && g_slot70_creation.desc.Height == 0x80 &&
+           g_slot70_creation.desc.Format == DXGI_FORMAT_R8_UNORM &&
+           g_slot70_creation.desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+           g_slot70_creation.desc.Flags == D3D12_RESOURCE_FLAG_NONE &&
+           g_slot70_creation.desc.SampleDesc.Count == 1);
+    EXPECT(made->calls[7] == 1);  // ID3D12Resource::WriteToSubresource, the linear subresource-0 fill
+    EXPECT(mock->srv_calls == 1 && mock->srv_resource == reinterpret_cast<std::uint64_t>(made));
+    EXPECT(mock->srv_desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && mock->srv_desc.Format == DXGI_FORMAT_R8_UNORM);
+    EXPECT(destination[0] == 0x18u);
+
+    // 3. A later record at the same address reuses the texture this port made: no second creation, one more T#.
+    alignas(32) std::uint32_t reused_destination[8] = {};
+    EXPECT(hr_of(raw(device, 70, word(&publication), word(record), word(reused_destination))) == S_OK);
+    EXPECT(g_slot70_creation.calls == 1 && made->calls[7] == 1);
+    EXPECT(mock->srv_calls == 2 && mock->srv_resource == reinterpret_cast<std::uint64_t>(made));
+    EXPECT(reused_destination[0] == 0x18u);
+
+    // 4. A console creation at the address (slot 133 records the title VA) is the resource, and a publication of another
+    //    shape there is refused: a created stand-in is never re-shaped by a view.
+    Mock* const title_texture = new_mock(Kind::resource);
+    title_texture->refs = 1;
+    g_slot70_creation = {};
+    g_slot70_creation.make = reinterpret_cast<ID3D12Resource*>(title_texture);
+    D3D12_RESOURCE_DESC title_desc = slot70_texture_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 0x40, 0x40, 1, 1);
+    static std::uint32_t title_pages[0x40 * 0x40];
+    const std::uint64_t title_va = reinterpret_cast<std::uint64_t>(title_pages);
+    const GUID resource_iid = __uuidof(ID3D12Resource);
+    void* title_out = nullptr;
+    EXPECT(hr_of(raw(device, 133, word(title_pages), word(&title_desc), 0xFFFFFFFFull, 0, word(&resource_iid),
+                     word(&title_out))) == S_OK);
+    EXPECT(g_slot70_creation.calls == 1 && title_out == reinterpret_cast<void*>(title_texture));
+    std::uint8_t title_record[0x40] = {};
+    slot70_make_record(title_record, title_va);
+    alignas(32) std::uint32_t title_destination[8] = {};
+    EXPECT(hr_of(raw(device, 70, word(&title_desc), word(title_record), word(title_destination))) == S_OK);
+    EXPECT(mock->srv_calls == 3 && mock->srv_resource == reinterpret_cast<std::uint64_t>(title_texture));
+    EXPECT(g_slot70_creation.calls == 1);  // reused: the committed-texture path was not entered again
+    EXPECT(title_destination[0] == 0x18u);
+    D3D12_RESOURCE_DESC other_desc = title_desc;
+    other_desc.Width = 0x80;
+    alignas(32) std::uint32_t other_destination[8] = {};
+    EXPECT(hr_of(raw(device, 70, word(&other_desc), word(title_record), word(other_destination))) == E_NOTIMPL);
+    EXPECT(mock->srv_calls == 3 && other_destination[0] == 0);
+
+    // 5. The shim's own refusals, each leaving the destination untouched: a zero address, an unreadable address, a
+    //    readable span shorter than subresource 0 (count/size mismatch), an over-cap payload and an unsupported format.
+    const auto refused = [&](const D3D12_RESOURCE_DESC& desc, const std::uint8_t* candidate) {
+        alignas(32) std::uint32_t slot[8] = {};
+        const HRESULT answer = hr_of(raw(device, 70, word(&desc), word(candidate), word(slot)));
+        return answer == E_NOTIMPL && slot[0] == 0 && slot[1] == 0;
+    };
+    std::uint8_t candidate[0x40] = {};
+    EXPECT(refused(publication, candidate));  // address zero: not a decodable view
+    slot70_make_record(candidate, 0x1000);
+    EXPECT(refused(publication, candidate));  // nothing readable at the address
+    void* const page = VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    EXPECT(page != nullptr);
+    if (page) {
+        const std::uint64_t near_end = reinterpret_cast<std::uint64_t>(page) + 0x1000 - 64;
+        slot70_make_record(candidate, near_end);
+        EXPECT(refused(publication, candidate));  // 64 readable bytes for a 32,768-byte subresource
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+    slot70_make_record(candidate, address);
+    EXPECT(refused(slot70_texture_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 0x4000, 0x4000, 1, 1), candidate));  // over the cap
+    EXPECT(refused(slot70_texture_desc(DXGI_FORMAT_R16G16B16A16_FLOAT, 0x100, 0x80, 1, 1), candidate));  // no footprint
+    EXPECT(mock->srv_calls == 3);
+    EXPECT(release(title_out) == 0);
+    xs::set_placed_at_va_handler(nullptr);
+    EXPECT(release(device) == 0 && mock->refs == 0);
+    EXPECT(made->refs == 0);  // the device proxy released the texture this port made for it
+    std::printf("%s: console slot 70's address texture view decodes record+0x28 and the descriptor offsets, reuses a "
+                "creation at the address, makes and fills the described committed texture through the slot-133 handler and "
+                "publishes the layer T# through the real CreateShaderResourceView; zero/over-48-bit addresses, a bad "
+                "mapping, buffer/unsupported-format/non-linear/MSAA/GPU-written descriptions, over-cap payloads and the "
+                "count/size mismatch refuse without writing a descriptor\n",
+                g_label);
     return 0;
 }
 
@@ -3714,6 +4024,7 @@ int main(int argc, char** argv) {
     EXPECT(::SetEnvironmentVariableA("PALMETTO_SLOT70_PUBLISH", "1") != FALSE);
     EXPECT(::SetEnvironmentVariableA("PALMETTO_SLOT70_CENSUS", "1") != FALSE);
     EXPECT(::SetEnvironmentVariableA("PALMETTO_SLOT70_PAIR", "1") != FALSE);
+    EXPECT(::SetEnvironmentVariableA("PALMETTO_SLOT70_TEXVIEW", "1") != FALSE);
     if (check_tail(true) || check_queue_console_slots() || check_queue_copy_page_mappings() || check_levels() ||
         check_fence1() || check_create_failures() || check_open_shared() || check_alloc_failures() ||
         check_allocators() || check_xbox_slots() || check_frame_event_forwarding() ||
@@ -3721,7 +4032,8 @@ int main(int argc, char** argv) {
         check_console_command_list() || check_allocator_callback_invocation() || check_slot57_graphics_record() ||
         check_memory_wait_policy() || check_memory_wait_split() ||
         check_slot55_derived_pipeline_state() || check_console_command_signature() ||
-        check_console_texture_translation() || check_slot70_console_view())
+        check_console_texture_translation() || check_slot70_console_view() ||
+        (std::getenv("PALMETTO_TEST_SLOT70_TEXVIEW") ? check_slot70_texture_view() : 0))
         return 1;
     std::printf("xs_proxy_mock_test: PASS (%d allocations refused on purpose)\n", g_failed_news);
     return 0;

@@ -93,6 +93,7 @@ extern "C" void palmetto_register_fence_value_watcher(void* fn) {
 
 #include "../src/graphics_pso.h"     // slot 57: the record -> PC graphics pipeline builder (docs/graphics_pso.md)
 #include "../src/shader_library.h"  // palmetto::fspx_payload_from_parts for slot 67
+#include "../src/console_slot70_view.h"  // slot 70's address texture view: the record/view/size rules (docs/device_slot70.md)
 
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -825,6 +826,10 @@ inline D3D12_RESOURCE_ALLOCATION_INFO slot25_allocation_info(ID3D12Device* real,
     return info;
 }
 
+// The textures the slot-70 address view made on this device, one reference each, released when the proxy goes so the
+// resources die before the layer device behind it (docs/device_slot70.md section 14). Defined with the registry below.
+void slot70_release_texture_views(ID3D12Device* real);
+
 unsigned long proxy_add_ref(DeviceProxy* self) {
     note_slot(1);
     return self->refs.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -835,6 +840,7 @@ unsigned long proxy_release(DeviceProxy* self) {
     const unsigned long refs = self->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (refs == 0) {
         ID3D12Device* real = self->real;
+        slot70_release_texture_views(real);
         delete self;
         if (real) real->Release();
     }
@@ -5482,7 +5488,7 @@ bool slot70_measurement_enabled() {
     static const bool on = [] {
         return slot70_enabled("PALMETTO_SLOT70_PROBE") || slot70_enabled("PALMETTO_SLOT70_CBV") ||
                slot70_enabled("PALMETTO_SLOT70_PUBLISH") || slot70_enabled("PALMETTO_SLOT70_CENSUS") ||
-               slot70_enabled("PALMETTO_SLOT70_PAIR");
+               slot70_enabled("PALMETTO_SLOT70_PAIR") || slot70_enabled("PALMETTO_SLOT70_TEXVIEW");
     }();
     return on;
 }
@@ -5512,6 +5518,33 @@ bool slot70_census_enabled() {
 bool slot70_pair_enabled() {
     static const bool on = slot70_enabled("PALMETTO_SLOT70_PAIR");
     return on;
+}
+// The address texture view (docs/device_slot70.md section 14): a texture-shaped publication whose 64-byte record names
+// the texture's console memory at +0x28 is resolved to a creation at that address, or made from the description and
+// filled from those bytes, and the layer's own T# is written at the title destination. Off by default; the measured
+// refusal stays the answer for every call it declines.
+bool slot70_texture_view_enabled() {
+    static const bool on = slot70_enabled("PALMETTO_SLOT70_TEXVIEW");
+    return on;
+}
+// The content diagnostic: one readback of the first 128x128 texels of each texture this port makes, with the statistics
+// a boot can compare against the title's bytes without a draw consuming the descriptor.
+bool slot70_texture_view_readback_enabled() {
+    static const bool on = slot70_enabled("PALMETTO_SLOT70_TEXVIEW_READBACK");
+    return on;
+}
+// The per-texture fill bound (PALMETTO_SLOT70_TEXVIEW_MAX, default 64 MiB). A value switch: unset, empty or invalid text
+// keeps the default; the accepted range is 4 KiB .. 1 GiB, so a measurement can lower or raise one fill's bound loudly.
+std::uint64_t slot70_texture_view_max_bytes() {
+    static const std::uint64_t value = [] {
+        const char* text = std::getenv("PALMETTO_SLOT70_TEXVIEW_MAX");
+        if (!text || !*text) return palmetto::slot70view::kDefaultMaxBytes;
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(text, &end, 0);
+        if (end == text || parsed == 0) return palmetto::slot70view::kDefaultMaxBytes;
+        return std::clamp<std::uint64_t>(parsed, std::uint64_t{4096}, std::uint64_t{1} << 30);
+    }();
+    return value;
 }
 
 constexpr unsigned kSlot70Sites = 4;
@@ -5548,6 +5581,50 @@ std::atomic<std::uint64_t> g_slot70_pairs_found{0};
 std::atomic<std::uint64_t> g_slot70_pairs_published{0};
 std::atomic<std::uint64_t> g_slot70_pairs_none{0};
 std::atomic<bool> g_slot70_pair_logged{false};
+// The address texture view's counters and the textures it made (docs/device_slot70.md section 14). A texture is kept at
+// the console address whose bytes filled it, so a later record at the same address reuses it instead of making another;
+// the count and the byte total are the port's memory guard (port/src/console_slot70_view.h's bounds). The registry holds
+// one reference per made texture and releases it when the device proxy goes (slot70_release_texture_views above), before
+// the layer device behind it is released.
+std::atomic<std::uint64_t> g_slot70_texview_published{0};
+std::atomic<std::uint64_t> g_slot70_texview_created{0};
+std::atomic<std::uint64_t> g_slot70_texview_reused{0};
+std::atomic<std::uint64_t> g_slot70_texview_refused{0};
+std::atomic<std::uint64_t> g_slot70_texview_unreadable{0};
+std::atomic<std::uint64_t> g_slot70_texview_size_mismatch{0};
+std::atomic<std::uint64_t> g_slot70_texview_over_cap{0};
+std::atomic<std::uint64_t> g_slot70_texview_bytes{0};
+
+constexpr unsigned kSlot70TextViewTextures = palmetto::slot70view::kMaxTextures;
+struct Slot70TextViewTexture {
+    ID3D12Device* owner = nullptr;
+    std::uint64_t address = 0;  // the console GPU address the texture was made at
+    D3D12_RESOURCE_DESC publication{};
+    ID3D12Resource* resource = nullptr;
+    std::uint64_t bytes = 0;  // subresource 0's size, the number the port's total is kept on
+};
+Slot70TextViewTexture g_slot70_texview_textures[kSlot70TextViewTextures];
+unsigned g_slot70_texview_texture_count = 0;
+std::uint64_t g_slot70_texview_texture_bytes = 0;
+std::mutex g_slot70_texview_mutex;
+
+void slot70_release_texture_views(ID3D12Device* real) {
+    std::lock_guard lock(g_slot70_texview_mutex);
+    unsigned kept = 0;
+    std::uint64_t bytes = 0;
+    for (unsigned i = 0; i < g_slot70_texview_texture_count; ++i) {
+        Slot70TextViewTexture entry = g_slot70_texview_textures[i];
+        if (entry.resource && entry.owner == real) {
+            entry.resource->Release();
+            continue;
+        }
+        g_slot70_texview_textures[kept] = entry;
+        bytes += entry.bytes;
+        ++kept;
+    }
+    g_slot70_texview_texture_count = kept;
+    g_slot70_texview_texture_bytes = bytes;
+}
 
 void slot70_refuse_matrix_shape(const char* reason, std::atomic<bool>& logged) {
     g_slot70_matrix_shape_refused.fetch_add(1, std::memory_order_relaxed);
@@ -5740,6 +5817,23 @@ void slot70_summary(std::uint64_t calls) {
                  static_cast<unsigned long long>(g_slot70_pairs_found.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_slot70_pairs_none.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_slot70_pairs_published.load(std::memory_order_relaxed)));
+    if (slot70_texture_view_enabled())
+        std::fprintf(stderr,
+                     "[rt] d3d12_xs: slot 70 texview: %llu T# published (%llu texture(s) made, %llu reused), %llu "
+                     "refused: %llu address unreadable, %llu count/size mismatch, %llu over the cap, %llu other; %llu "
+                     "byte(s) of subresource 0 read\n",
+                     static_cast<unsigned long long>(g_slot70_texview_published.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_slot70_texview_created.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_slot70_texview_reused.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_slot70_texview_refused.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_slot70_texview_unreadable.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_slot70_texview_size_mismatch.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_slot70_texview_over_cap.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_slot70_texview_refused.load(std::memory_order_relaxed) -
+                                                     g_slot70_texview_unreadable.load(std::memory_order_relaxed) -
+                                                     g_slot70_texview_size_mismatch.load(std::memory_order_relaxed) -
+                                                     g_slot70_texview_over_cap.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_slot70_texview_bytes.load(std::memory_order_relaxed)));
     {
         const std::lock_guard lock(g_slot70_creation_mutex);
         const std::uint64_t total =
@@ -6112,6 +6206,20 @@ void slot70_texture_probe(const D3D12_RESOURCE_DESC* desc, const std::uint8_t* r
                  format_word, block_non_zero, static_cast<unsigned long long>(dest & ~std::uint64_t(0xFFFF)),
                  static_cast<unsigned long long>(dest & 0xFFFF), static_cast<unsigned long long>(call), before[0],
                  before[1], before[2], before[3], before[4], before[5], before[6], before[7]);
+    // The fields this increment reads for logging only (docs/device_slot70.md section 14, unknowns U1/U3/U5/U6/U7): the
+    // description's layout/sample/flags and the record's view format, dimension, mapping and +0x3C flag. Words only.
+    std::uint32_t view_format = 0, view_dimension = 0, view_mapping = 0, view_flag = 0;
+    if (record_readable && record) {
+        std::memcpy(&view_format, record + palmetto::slot70view::kFormatOffset, sizeof(view_format));
+        std::memcpy(&view_dimension, record + palmetto::slot70view::kDimensionOffset, sizeof(view_dimension));
+        std::memcpy(&view_mapping, record + palmetto::slot70view::kMappingOffset, sizeof(view_mapping));
+        std::memcpy(&view_flag, record + palmetto::slot70view::kFlagOffset, sizeof(view_flag));
+    }
+    std::fprintf(stderr,
+                 "[rt] d3d12_xs: slot 70 texture probe: desc layout=0x%x samples=%u flags=0x%x; record fmt=0x%x dim=0x%x "
+                 "mapping=0x%x flag=0x%x\n",
+                 static_cast<unsigned>(desc->Layout), desc->SampleDesc.Count, static_cast<unsigned>(desc->Flags),
+                 view_format, view_dimension, view_mapping, view_flag);
 }
 
 void slot70_texture_probe_redump(std::uint64_t call) {
@@ -6137,6 +6245,299 @@ void slot70_texture_probe_redump(std::uint64_t call) {
                      static_cast<unsigned long long>(dest & 0xFFFF), now[0], now[1], now[2], now[3], now[4], now[5],
                      now[6], now[7]);
     }
+}
+
+// ---- An address texture view (PALMETTO_SLOT70_TEXVIEW=1, docs/device_slot70.md section 14) --------------------------
+//
+// The 60 startup texture publications carry a texture resource description (arg1) and a 0x40-byte view record (arg2)
+// whose +0x28 qword names the texture's texel memory in this process (the measured non-zero dword counts of the 64 bytes
+// it names are the extent's texel payload). The record is answered with the layer's own GFX10 T# at the title
+// destination: a creation the title already made at the address is reused, otherwise the described committed texture is
+// made through the existing slot-133 placed-resource handler (which also registers it at the address in the layer's
+// placed_resources) and filled row-major from the title's bytes, and the same real CreateShaderResourceView the pair
+// path calls writes the T#. No console T# encoding is inferred. Every refusal is named once and leaves the destination
+// untouched, so a call this branch declines falls through to the pairing and then to the measured refusal.
+
+// The bytes readable from `address` in this process, up to `limit`, stopping at the first page that is not committed
+// readable memory. Accepts the cache attributes the placed import accepts (the layer's diagnostic reader refuses
+// WRITECOMBINE/NOCACHE, and the title's texture memory can be write-combined); rejects NOACCESS, GUARD and execute-only
+// pages, as the guarded readers do.
+std::uint64_t slot70_readable_span(std::uint64_t address, std::uint64_t limit) {
+    if (!address || !limit) return 0;
+    std::uint64_t got = 0;
+    while (got < limit) {
+        const std::uint64_t at = address + got;
+        MEMORY_BASIC_INFORMATION region{};
+        if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), &region, sizeof(region)) !=
+            sizeof(region))
+            break;
+        if (region.State != MEM_COMMIT || (region.Protect & PAGE_GUARD)) break;
+        const DWORD protect = region.Protect & 0xffu;
+        if (protect == PAGE_NOACCESS || protect == PAGE_EXECUTE) break;
+        const std::uint64_t base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(region.BaseAddress));
+        if (at < base) break;
+        const std::uint64_t available = base + static_cast<std::uint64_t>(region.RegionSize) - at;
+        if (!available) break;
+        got += std::min(available, limit - got);
+    }
+    return got;
+}
+
+// The bytes the record's address names: the CPU half of a GPU-view reservation pair first (the measured layout
+// docs/peer_port_movie.md section 11 records), else the address itself. `reason` is set when the address is inside a
+// GPU-view reservation with no paired CPU view: reading that window would read memory no title page is mapped at.
+std::uint64_t slot70_texview_source(std::uint64_t address, std::uint64_t bytes, std::uint64_t& source,
+                                    const char*& reason) {
+    source = address;
+    reason = nullptr;
+    if (!address || !bytes) return 0;
+    if (rt::xmem::gpu_view_resolve) {
+        std::uint64_t cpu = 0;
+        const rt::xmem::GpuViewResolve answer = rt::xmem::gpu_view_resolve(address, bytes, &cpu);
+        if (answer == rt::xmem::GpuViewResolve::gpu_only) {
+            reason = "the address is inside a GPU-view reservation with no paired CPU view";
+            return 0;
+        }
+        if (answer == rt::xmem::GpuViewResolve::paired && cpu) source = cpu;
+    }
+    return slot70_readable_span(source, bytes);
+}
+
+bool slot70_same_texture_shape(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
+    return a.Dimension == b.Dimension && a.Width == b.Width && a.Height == b.Height &&
+           a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels && a.Format == b.Format;
+}
+
+enum class Slot70TexviewLookup : std::uint8_t { none = 0, found, mismatched };
+
+// A creation the title made at the address (the creation lifetime registry): a texture of the publication's shape is the
+// resource; anything else there is refused by name rather than guessed into a view.
+Slot70TexviewLookup slot70_find_created_texview(const D3D12_RESOURCE_DESC& publication, std::uint64_t address,
+                                                ID3D12Resource*& resource) {
+    resource = nullptr;
+    const std::lock_guard lock(g_slot70_creation_mutex);
+    const std::uint64_t total = g_slot70_creation_total < kSlot70Creations ? g_slot70_creation_total : kSlot70Creations;
+    bool any = false;
+    for (std::uint64_t i = 0; i < total; ++i) {
+        const Slot70CreationRecord& entry = g_slot70_creations[i];
+        if (!entry.resource) continue;
+        if (entry.title_va != address && entry.gpu_va != address) continue;
+        any = true;
+        if (slot70_same_texture_shape(entry.desc, publication)) {
+            resource = reinterpret_cast<ID3D12Resource*>(entry.resource);
+            return Slot70TexviewLookup::found;
+        }
+    }
+    return any ? Slot70TexviewLookup::mismatched : Slot70TexviewLookup::none;
+}
+
+// A texture this port made at the address on an earlier record: reused instead of made again.
+Slot70TexviewLookup slot70_find_made_texview(const D3D12_RESOURCE_DESC& publication, std::uint64_t address,
+                                             ID3D12Resource*& resource) {
+    resource = nullptr;
+    const std::lock_guard lock(g_slot70_texview_mutex);
+    for (unsigned i = 0; i < g_slot70_texview_texture_count; ++i) {
+        Slot70TextViewTexture& entry = g_slot70_texview_textures[i];
+        if (entry.address != address) continue;
+        if (slot70_same_texture_shape(entry.publication, publication)) {
+            resource = entry.resource;
+            return Slot70TexviewLookup::found;
+        }
+        return Slot70TexviewLookup::mismatched;
+    }
+    return Slot70TexviewLookup::none;
+}
+
+void slot70_refuse_texture_view(const char* reason, std::uint64_t address) {
+    g_slot70_texview_refused.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<unsigned> lines{0};
+    if (lines.fetch_add(1, std::memory_order_relaxed) < 8)
+        std::fprintf(stderr, "[rt] d3d12_xs: slot 70 texview: refusing 0x%llx: %s; no T# written\n",
+                     static_cast<unsigned long long>(address), reason);
+}
+
+// The T# at the title destination: the same call the pair path makes, so the encoding, the bindless registration and
+// the 32-byte descriptor write are the measured ones.
+void slot70_write_texture_view(DeviceProxy* self, ID3D12Resource* resource,
+                               const D3D12_SHADER_RESOURCE_VIEW_DESC& srv, std::uint64_t destination) {
+    self->real->CreateShaderResourceView(resource, &srv,
+                                         D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(destination)});
+}
+
+// The content arm: one readback of the made texture's first 128x128 texels, with the statistics a boot compares against
+// the title's bytes without a draw consuming the descriptor. Off unless PALMETTO_SLOT70_TEXVIEW_READBACK is set.
+void slot70_texview_readback(ID3D12Resource* resource, const palmetto::slot70view::Plan& plan, std::uint64_t address) {
+    if (!slot70_texture_view_readback_enabled() || !resource) return;
+    const std::uint64_t width = std::min<std::uint64_t>(plan.publication.Width, 128);
+    const std::uint64_t height = std::min<std::uint64_t>(std::uint64_t(plan.publication.Height), 128);
+    const unsigned block_x = plan.footprint.block_x ? plan.footprint.block_x : 1;
+    const unsigned block_y = plan.footprint.block_y ? plan.footprint.block_y : 1;
+    const std::uint64_t row_bytes = ((width + block_x - 1) / block_x) * plan.footprint.bytes;
+    const std::uint64_t rows = (height + block_y - 1) / block_y;
+    if (!row_bytes || !rows || row_bytes > UINT32_MAX || row_bytes * rows > UINT32_MAX) return;
+    std::vector<std::uint8_t> window(static_cast<std::size_t>(row_bytes * rows));
+    D3D12_BOX box{};
+    box.right = static_cast<UINT>(width);
+    box.bottom = static_cast<UINT>(height);
+    box.back = 1;
+    const HRESULT read = resource->ReadFromSubresource(window.data(), static_cast<UINT>(row_bytes),
+                                                       static_cast<UINT>(row_bytes * rows), 0, &box);
+    if (FAILED(read)) {
+        static std::atomic<unsigned> lines{0};
+        if (lines.fetch_add(1, std::memory_order_relaxed) < 8)
+            std::fprintf(stderr,
+                         "[rt] d3d12_xs: slot 70 texview readback: title VA 0x%llx 0x%llx x 0x%x format 0x%x: the "
+                         "subresource could not be read back (HRESULT 0x%08x)\n",
+                         static_cast<unsigned long long>(address),
+                         static_cast<unsigned long long>(plan.publication.Width), plan.publication.Height,
+                         static_cast<unsigned>(plan.publication.Format), static_cast<unsigned>(read));
+        return;
+    }
+    std::uint64_t sum = 0, non_black = 0, minimum = 255, maximum = 0;
+    for (const std::uint8_t byte : window) {
+        sum += byte;
+        minimum = std::min<std::uint64_t>(minimum, byte);
+        maximum = std::max<std::uint64_t>(maximum, byte);
+        if (byte) ++non_black;
+    }
+    const std::uint64_t count = static_cast<std::uint64_t>(window.size());
+    std::fprintf(stderr,
+                 "[rt] d3d12_xs: slot 70 texview readback: title VA 0x%llx 0x%llx x 0x%x format 0x%x: first %llu x %llu "
+                 "texels, %llu byte(s): mean %llu min %llu max %llu non-black %llu/%llu\n",
+                 static_cast<unsigned long long>(address), static_cast<unsigned long long>(plan.publication.Width),
+                 plan.publication.Height, static_cast<unsigned>(plan.publication.Format),
+                 static_cast<unsigned long long>(width), static_cast<unsigned long long>(rows),
+                 static_cast<unsigned long long>(count), static_cast<unsigned long long>(count ? sum / count : 0),
+                 static_cast<unsigned long long>(minimum), static_cast<unsigned long long>(maximum),
+                 static_cast<unsigned long long>(non_black), static_cast<unsigned long long>(count));
+}
+
+// The branch's body. S_OK means the layer T# was written at the title destination; every other answer is a named
+// refusal (counted, logged once per reason) that leaves the destination as it was.
+HRESULT slot70_address_texture_view(DeviceProxy* self, const D3D12_RESOURCE_DESC& publication, const std::uint8_t* record,
+                                    std::uint64_t destination, std::uint64_t call) {
+    namespace v = palmetto::slot70view;
+    v::Plan plan{};
+    const v::Refusal shape = v::plan_view(publication, record, record ? v::kRecordBytes : 0,
+                                          slot70_texture_view_max_bytes(), plan);
+    if (shape != v::Refusal::none) {
+        if (shape == v::Refusal::payload_over_cap) g_slot70_texview_over_cap.fetch_add(1, std::memory_order_relaxed);
+        slot70_refuse_texture_view(v::refusal_name(shape), plan.view.address);
+        return E_NOTIMPL;
+    }
+    if (!((destination & 15) == 0) || !readable_range(reinterpret_cast<const void*>(destination), 32)) {
+        slot70_refuse_texture_view(v::refusal_name(v::Refusal::destination_unwritable), plan.view.address);
+        return E_NOTIMPL;
+    }
+    ID3D12Resource* resource = nullptr;
+    Slot70TexviewLookup lookup = slot70_find_created_texview(publication, plan.view.address, resource);
+    if (lookup == Slot70TexviewLookup::none)
+        lookup = slot70_find_made_texview(publication, plan.view.address, resource);
+    if (lookup == Slot70TexviewLookup::mismatched) {
+        slot70_refuse_texture_view(v::refusal_name(v::Refusal::creation_shape_mismatch), plan.view.address);
+        return E_NOTIMPL;
+    }
+    if (lookup == Slot70TexviewLookup::found) {
+        slot70_write_texture_view(self, resource, plan.srv, destination);
+        const std::uint64_t published = g_slot70_texview_published.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_slot70_texview_reused.fetch_add(1, std::memory_order_relaxed);
+        if (published <= 8 || call % 4096 == 0)
+            std::fprintf(stderr,
+                         "[rt] d3d12_xs: slot 70 texview: reused a creation title VA 0x%llx dim=%u 0x%llx x 0x%x "
+                         "format=0x%x mips=0x%x array=0x%x -> %llu B of subresource 0, layer T# at dest page=0x%llx "
+                         "off=0x%llx, call=%llu, published #%llu\n",
+                         static_cast<unsigned long long>(plan.view.address),
+                         static_cast<unsigned>(publication.Dimension),
+                         static_cast<unsigned long long>(publication.Width), publication.Height,
+                         static_cast<unsigned>(publication.Format), static_cast<unsigned>(publication.MipLevels),
+                         static_cast<unsigned>(publication.DepthOrArraySize),
+                         static_cast<unsigned long long>(plan.bytes),
+                         static_cast<unsigned long long>(destination & ~std::uint64_t(0xFFFF)),
+                         static_cast<unsigned long long>(destination & 0xFFFF),
+                         static_cast<unsigned long long>(call), static_cast<unsigned long long>(published));
+        return S_OK;
+    }
+    // No creation at the address: the record's own bytes are the texture. A readable span shorter than subresource 0
+    // is a count/size mismatch, and a span of zero is an unreadable address; both are refused before anything is made.
+    std::uint64_t source = plan.view.address;
+    const char* why = nullptr;
+    const std::uint64_t readable = slot70_texview_source(plan.view.address, plan.bytes, source, why);
+    const v::Refusal read_refusal = v::check_readable(readable, plan.bytes);
+    if (read_refusal != v::Refusal::none) {
+        if (read_refusal == v::Refusal::address_unreadable) g_slot70_texview_unreadable.fetch_add(1, std::memory_order_relaxed);
+        if (read_refusal == v::Refusal::count_size_mismatch)
+            g_slot70_texview_size_mismatch.fetch_add(1, std::memory_order_relaxed);
+        slot70_refuse_texture_view(why ? why : v::refusal_name(read_refusal), plan.view.address);
+        return E_NOTIMPL;
+    }
+    {
+        const std::lock_guard lock(g_slot70_texview_mutex);
+        if (g_slot70_texview_texture_count >= kSlot70TextViewTextures ||
+            g_slot70_texview_texture_bytes + plan.bytes > v::kMaxTotalBytes) {
+            slot70_refuse_texture_view(v::refusal_name(v::Refusal::budget_exhausted), plan.view.address);
+            return E_NOTIMPL;
+        }
+    }
+    const PlacedAtVaHandler create = placed_at_va_handler();
+    if (!create) {
+        slot70_refuse_texture_view(v::refusal_name(v::Refusal::handler_missing), plan.view.address);
+        return E_NOTIMPL;
+    }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(plan.bytes));
+    std::memcpy(bytes.data(), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(source)), bytes.size());
+    ID3D12Resource* made = nullptr;
+    const HRESULT created = create(self->real, reinterpret_cast<void*>(static_cast<std::uintptr_t>(plan.view.address)),
+                                   plan.host, 0xFFFFFFFFu, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&made));
+    if (FAILED(created) || !made) {
+        if (made) made->Release();
+        slot70_refuse_texture_view(v::refusal_name(v::Refusal::create_refused), plan.view.address);
+        return E_NOTIMPL;
+    }
+    D3D12_BOX box{};
+    box.right = static_cast<UINT>(plan.publication.Width);
+    box.bottom = static_cast<UINT>(plan.publication.Height);
+    box.back = 1;  // subresource 0: mip 0, layer 0, slice 0
+    const HRESULT filled = made->WriteToSubresource(0, &box, bytes.data(), static_cast<UINT>(plan.row_bytes),
+                                                    static_cast<UINT>(plan.row_bytes * plan.rows));
+    if (FAILED(filled)) {
+        made->Release();
+        slot70_refuse_texture_view(v::refusal_name(v::Refusal::fill_refused), plan.view.address);
+        return E_NOTIMPL;
+    }
+    {
+        const std::lock_guard lock(g_slot70_texview_mutex);
+        if (g_slot70_texview_texture_count >= kSlot70TextViewTextures ||
+            g_slot70_texview_texture_bytes + plan.bytes > v::kMaxTotalBytes) {
+            made->Release();
+            slot70_refuse_texture_view(v::refusal_name(v::Refusal::budget_exhausted), plan.view.address);
+            return E_NOTIMPL;
+        }
+        Slot70TextViewTexture& entry = g_slot70_texview_textures[g_slot70_texview_texture_count++];
+        entry.owner = self->real;
+        entry.address = plan.view.address;
+        entry.publication = plan.publication;
+        entry.resource = made;  // the registry keeps the creation reference until the device proxy goes
+        entry.bytes = plan.bytes;
+        g_slot70_texview_texture_bytes += plan.bytes;
+    }
+    slot70_texview_readback(made, plan, plan.view.address);
+    slot70_write_texture_view(self, made, plan.srv, destination);
+    const std::uint64_t published = g_slot70_texview_published.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_slot70_texview_created.fetch_add(1, std::memory_order_relaxed);
+    g_slot70_texview_bytes.fetch_add(plan.bytes, std::memory_order_relaxed);
+    if (published <= 8 || call % 4096 == 0)
+        std::fprintf(stderr,
+                     "[rt] d3d12_xs: slot 70 texview: made title VA 0x%llx dim=%u 0x%llx x 0x%x format=0x%x mips=0x%x "
+                     "array=0x%x -> %llu B of subresource 0, layer T# at dest page=0x%llx off=0x%llx, call=%llu, "
+                     "published #%llu\n",
+                     static_cast<unsigned long long>(plan.view.address), static_cast<unsigned>(publication.Dimension),
+                     static_cast<unsigned long long>(publication.Width), publication.Height,
+                     static_cast<unsigned>(publication.Format), static_cast<unsigned>(publication.MipLevels),
+                     static_cast<unsigned>(publication.DepthOrArraySize), static_cast<unsigned long long>(plan.bytes),
+                     static_cast<unsigned long long>(destination & ~std::uint64_t(0xFFFF)),
+                     static_cast<unsigned long long>(destination & 0xFFFF), static_cast<unsigned long long>(call),
+                     static_cast<unsigned long long>(published));
+    return S_OK;
 }
 
 std::uint64_t proxy_console_slot70(DeviceProxy* self, std::uint64_t caller, std::uint64_t a1, std::uint64_t a2,
@@ -6339,6 +6740,15 @@ std::uint64_t proxy_console_slot70(DeviceProxy* self, std::uint64_t caller, std:
                          descriptor[3]);
         }
         return hr_to_u64(S_OK);
+    }
+
+    // ---- An address texture view (PALMETTO_SLOT70_TEXVIEW=1, docs/device_slot70.md section 14) ----------------------
+    // The 60 startup texture publications carry a texture resource description and a 0x40-byte view record whose +0x28
+    // names the texture's texels. The branch runs before the shape pairing because the record carries the identity; a
+    // call it declines (a named refusal counted inside) falls through to the pairing and then to the measured refusal.
+    if (slot70_texture_view_enabled() && desc_readable && resource->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (SUCCEEDED(slot70_address_texture_view(self, *resource, record_readable ? record_bytes : nullptr, a3, call)))
+            return hr_to_u64(S_OK);
     }
 
     // ---- Pairing a texture-shaped publication with a recorded creation (PALMETTO_SLOT70_PAIR=1) ------------------

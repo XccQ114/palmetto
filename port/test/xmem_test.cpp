@@ -2119,6 +2119,216 @@ void test_gpu_view_pairing_runtime(const PhysicalApi& api) {
     set_gpu_view_pair_plan(GpuViewPairPlan{});
 }
 
+// docs/peer_port_movie.md section 18: the pure half of the population walk - the switch text, the per-submission budget,
+// the cheap head hash, the dirty-range table the shim's page-write hook marks, and the report's shape.
+void test_gpu_view_populate_slice() {
+    using namespace rt::xmem;
+    // The switch: only the documented on words enable it, and the two bounds parse after ':'; anything else is off.
+    check(!gpu_view_populate_plan_from(nullptr).enabled(), "gpu-view populate: unset leaves the one-shot import");
+    check(!gpu_view_populate_plan_from("").enabled(), "gpu-view populate: an empty switch is off");
+    check(!gpu_view_populate_plan_from("0").enabled(), "gpu-view populate: a zero switch is off");
+    check(!gpu_view_populate_plan_from("off").enabled(), "gpu-view populate: an explicit off is off");
+    check(!gpu_view_populate_plan_from("watch").enabled(), "gpu-view populate: an unknown word is off, never a guess");
+    check(!gpu_view_populate_plan_from("onx").enabled(), "gpu-view populate: a longer word is not on");
+    const auto on = gpu_view_populate_plan_from("on");
+    check(on.enabled() && on.max_textures == 4 && on.max_bytes == (std::uint64_t(8) << 20) && on.head_bytes == 64,
+          "gpu-view populate: on is the documented default plan");
+    check(gpu_view_populate_plan_from("1").enabled() && gpu_view_populate_plan_from("ON").enabled() &&
+              gpu_view_populate_plan_from("yes").enabled() && gpu_view_populate_plan_from("true").enabled(),
+          "gpu-view populate: 1, on, yes and true enable it, case-insensitively");
+    const auto tuned = gpu_view_populate_plan_from("on:2:0x100000");
+    check(tuned.enabled() && tuned.max_textures == 2 && tuned.max_bytes == 0x100000,
+          "gpu-view populate: on:<textures>:<bytes> sets both bounds (hex accepted)");
+    check(gpu_view_populate_plan_from("on::4096").max_bytes == 4096 &&
+              gpu_view_populate_plan_from("on::4096").max_textures == 4,
+          "gpu-view populate: an empty textures field keeps its default and the bytes field still applies");
+    check(gpu_view_populate_plan_from("on:3").max_textures == 3 &&
+              gpu_view_populate_plan_from("on:3").max_bytes == (std::uint64_t(8) << 20),
+          "gpu-view populate: a trailing textures field leaves the bytes default");
+    check(gpu_view_populate_plan_from("on:x:y").max_textures == 4 &&
+              gpu_view_populate_plan_from("on:x:y").max_bytes == (std::uint64_t(8) << 20),
+          "gpu-view populate: unreadable fields keep the defaults");
+    check(gpu_view_populate_plan_from("on:0:0").max_textures == 4 &&
+              gpu_view_populate_plan_from("on:0:0").max_bytes == (std::uint64_t(8) << 20),
+          "gpu-view populate: a zero field keeps its default (never a zero-copy submission)");
+
+    // The budget: at most the planned textures and bytes a submission; an oversized subresource is deferred, never
+    // half-copied, and nothing is admitted after the texture bound.
+    {
+        GpuViewPopulatePlan plan;
+        plan.mode = GpuViewPopulateMode::on;
+        plan.max_textures = 2;
+        plan.max_bytes = 100;
+        GpuViewPopulateBudget budget(plan);
+        check(budget.take(60) && budget.remaining() == 40, "populate budget: a subresource that fits is admitted");
+        check(!budget.take(60), "populate budget: one that does not fit the bytes is deferred");
+        check(budget.take(40) && budget.remaining() == 0, "populate budget: the rest admits the next one exactly");
+        check(!budget.take(1), "populate budget: nothing is admitted after the texture bound");
+        check(budget.admitted() == 2 && budget.max_textures() == 2, "populate budget: the admitted count is bounded");
+    }
+    {
+        GpuViewPopulatePlan plan;
+        plan.mode = GpuViewPopulateMode::on;
+        plan.max_bytes = 100;
+        GpuViewPopulateBudget budget(plan);
+        check(!budget.take(101), "populate budget: a subresource larger than the whole bound is deferred (raise it)");
+        check(!budget.take(0), "populate budget: a zero-byte subresource is not admitted");
+    }
+
+    // The head hash: FNV-1a over the first look bytes; the basis with no bytes, and a change past the window invisible.
+    const std::uint8_t head[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const std::uint8_t same_head[8] = {1, 2, 3, 4, 9, 9, 9, 9};
+    check(gpu_view_head_hash(head, 0) == 0xcbf29ce484222325ull, "populate hash: no bytes is the FNV basis");
+    check(gpu_view_head_hash(nullptr, 64) == 0xcbf29ce484222325ull, "populate hash: a null head is the basis");
+    check(gpu_view_head_hash(head, 4) == gpu_view_head_hash(same_head, 4),
+          "populate hash: the window is the first look bytes (a change past it is invisible to the cheap signal)");
+    check(gpu_view_head_hash(head, 8) != gpu_view_head_hash(same_head, 8),
+          "populate hash: a change inside the window changes the hash");
+    check(gpu_view_head_hash(head, 8) == gpu_view_head_hash(head, 8), "populate hash: the same bytes hash the same");
+
+    // The dirty-range table: arm/forget bounds, mark by address, the take-and-clear, and the conservative mark-all.
+    {
+        GpuViewDirtyTable table;
+        check(table.arm(0, 0x100) == GpuViewDirtyTable::Arm::invalid &&
+                  table.arm(0x1000, 0) == GpuViewDirtyTable::Arm::invalid &&
+                  table.arm(UINT64_MAX, 2) == GpuViewDirtyTable::Arm::invalid,
+              "populate dirty: a null, zero-byte or wrapping span is refused");
+        check(table.arm(0x100000, 0x20000) == GpuViewDirtyTable::Arm::armed, "populate dirty: a span arms");
+        check(table.arm(0x100000, 0x20000) == GpuViewDirtyTable::Arm::already,
+              "populate dirty: the same span arming again is the import's retry, not a second span");
+        check(table.arm(0x200000, 0x10000) == GpuViewDirtyTable::Arm::armed && table.spans() == 2,
+              "populate dirty: a second span arms");
+        check(table.span_at(0x100010) == 0 && table.span_at(0x200010) == 1 && table.span_at(0x300000) == GpuViewDirtyTable::npos,
+              "populate dirty: a span is found by an address inside it, and only inside it");
+        check(table.mark(0x0fffe0, 0x10) == 0 && !table.dirty(0x100000),
+              "populate dirty: a mark that ends before the span misses");
+        check(table.mark(0x100010, 16) == 1 && table.dirty(0x100000),
+              "populate dirty: a mark inside the span flags it");
+        check(table.mark(0x100020, 16) == 0, "populate dirty: a second mark of a flagged span is not a new mark");
+        check(table.take(0x100000) && !table.take(0x100000),
+              "populate dirty: take returns the flag once and clears it");
+        check(table.mark(0x200010, 16) == 1, "populate dirty: a mark inside the second span flags only it");
+        check(table.mark_all() == 1 && table.marks() == 3, "populate dirty: mark-all flags only the clean span");
+        check(table.mark_all() == 0, "populate dirty: mark-all is empty when both are flagged");
+        // A mark that crosses a span boundary flags both adjacent spans (the conservative answer: both re-copy).
+        {
+            GpuViewDirtyTable adjacent;
+            adjacent.arm(0x400000, 0x10000);
+            adjacent.arm(0x410000, 0x10000);
+            check(adjacent.mark(0x40fff0, 0x20) == 2, "populate dirty: a mark crossing adjacent spans flags both");
+        }
+        check(table.forget(0x100000) && table.spans() == 1 && !table.dirty(0x100000),
+              "populate dirty: forget drops the span and its flag");
+        check(!table.forget(0x100000), "populate dirty: forgetting an unknown span is false");
+    }
+    {
+        GpuViewDirtyTable table;
+        bool full = false;
+        for (std::size_t i = 0; i < GpuViewDirtyTable::max_spans; ++i)
+            full |= table.arm(0x1000000 + i * 0x10000, 0x10000) != GpuViewDirtyTable::Arm::armed;
+        check(!full && table.spans() == GpuViewDirtyTable::max_spans, "populate dirty: spans up to the bound arm");
+        check(table.arm(0x9000000, 0x10000) == GpuViewDirtyTable::Arm::full,
+              "populate dirty: a span past the bound is refused (the caller keeps the head hash)");
+        table.mark(0x1000000, 0x10000);
+        table.clear();
+        check(table.spans() == 0 && table.marks() == 0, "populate dirty: clear forgets every span and the mark count");
+    }
+
+    // The report: the one line the boot prints, with every count in it.
+    {
+        GpuViewPopulateCounters counters;
+        counters.submissions = 9;
+        counters.tracked = 12;
+        counters.hashed = 12;
+        counters.dirty = 2;
+        counters.changed = 3;
+        counters.unchanged = 9;
+        counters.uploaded = 3;
+        counters.upload_bytes = 100;
+        counters.deferred = 1;
+        counters.unreadable = 0;
+        counters.dropped = 1;
+        char report[512] = {};
+        write_gpu_view_populate_report(counters, report, sizeof report);
+        check(std::strstr(report, "GPU-view populate:") != nullptr &&
+                  std::strstr(report, "12 walked") != nullptr && std::strstr(report, "9 submission") != nullptr &&
+                  std::strstr(report, "re-copied (100 B)") != nullptr &&
+                  std::strstr(report, "2 dirty-marked") != nullptr,
+              "populate report: one line names the tracked, walked, dirty-marked, changed and re-copied counts");
+        write_gpu_view_populate_report(counters, nullptr, 0);  // a null destination is a no-op
+    }
+}
+
+// docs/peer_port_movie.md section 18: the page-write hook through the real shim. A physical page is mapped into a reserved
+// window (the CPU reservation's shape), the span is armed as the device would arm it, and a page-list delivery of that
+// page's backing must mark the span; a page the span does not map must not. The switch's off value refuses the arm.
+void test_gpu_view_populate_runtime(const PhysicalApi& api) {
+    using namespace rt::xmem;
+    check(gpu_view_populate != nullptr && gpu_view_dirty_arm != nullptr && gpu_view_dirty_forget != nullptr &&
+              gpu_view_dirty_take != nullptr && gpu_view_dirty_mark != nullptr && gpu_view_dirty_marks != nullptr &&
+              write_physical_pages != nullptr,
+          "gpu-view populate runtime: the shim installed the plan, the page-write hooks and the delivery");
+    if (!gpu_view_populate || !gpu_view_dirty_arm || !gpu_view_dirty_forget || !gpu_view_dirty_take ||
+        !gpu_view_dirty_mark || !gpu_view_dirty_marks || !write_physical_pages)
+        return;
+    constexpr std::uint64_t kPages = 2;
+    auto* const window = static_cast<std::uint8_t*>(api.virtual_alloc(
+        nullptr, kPages * kPage64k, MEM_RESERVE | kXmem64kPages, 0x21, PAGE_READWRITE));
+    check(window != nullptr, "gpu-view populate runtime: a reserved 64 KiB-page window is the span to arm");
+    if (!window) return;
+    uint64_t pages[kPages] = {};
+    uint64_t count = kPages;
+    check(api.allocate(0x280, &count, pages) == TRUE && count == kPages,
+          "gpu-view populate runtime: two physical pages for the deliveries");
+    if (count != kPages) return;
+    check(api.map(window, 1, pages) == window, "gpu-view populate runtime: the first page maps into the span");
+
+    // The switch off (the default): nothing arms, so nothing can be marked - the pre-port path.
+    set_gpu_view_populate_plan(GpuViewPopulatePlan{});
+    check(!gpu_view_dirty_arm(reinterpret_cast<std::uint64_t>(window), kPage64k),
+          "gpu-view populate runtime: with the switch off the shim refuses to arm a span");
+    check(gpu_view_dirty_take(reinterpret_cast<std::uint64_t>(window)) == false,
+          "gpu-view populate runtime: with the switch off nothing is marked");
+
+    // The switch on: arm the two-page span, then deliver a page the span maps - the span is dirty, once.
+    set_gpu_view_populate_plan(GpuViewPopulatePlan{GpuViewPopulateMode::on, 4, std::uint64_t(8) << 20, 64});
+    const auto span_va = reinterpret_cast<std::uint64_t>(window);
+    check(gpu_view_dirty_arm(span_va, kPages * kPage64k), "gpu-view populate runtime: the import's span arms");
+    check(!gpu_view_dirty_take(span_va), "gpu-view populate runtime: a freshly armed span is clean");
+    std::vector<std::uint8_t> payload(4096, 0x5a);
+    const rt::xmem::PhysicalPageWrite first[1] = {{pages[0], 0, 4096}};
+    rt::xmem::PhysicalPageWriteStats stats;
+    std::uint64_t failed = 1;
+    check(rt::xmem::write_physical_pages(first, 1, payload.data(), &stats, &failed) && failed == 0,
+          "gpu-view populate runtime: the page-list delivery succeeds");
+    check(gpu_view_dirty_take(span_va), "gpu-view populate runtime: delivering a page the span maps marks the span");
+    check(!gpu_view_dirty_take(span_va), "gpu-view populate runtime: the mark is consumed once");
+    check(gpu_view_dirty_marks() >= 1, "gpu-view populate runtime: the page-write counter moved");
+
+    // A page that lands in the span after the arm is indexed by the mapping hook: its delivery marks the span too.
+    check(api.map(window + kPage64k, 1, pages + 1) == window + kPage64k,
+          "gpu-view populate runtime: a second page maps into the armed span after the arm");
+    const rt::xmem::PhysicalPageWrite second[1] = {{pages[1], 0, 4096}};
+    check(rt::xmem::write_physical_pages(second, 1, payload.data(), &stats, &failed) && failed == 0,
+          "gpu-view populate runtime: the second delivery succeeds");
+    check(gpu_view_dirty_take(span_va), "gpu-view populate runtime: a mapping made after the arm is still marked");
+
+    // A page nobody maps into the span is not a mark for it.
+    check(!gpu_view_dirty_take(span_va), "gpu-view populate runtime: the span is clean after the two marks");
+    // The walk's refused copy puts a taken verdict back: the span is dirty again for the next submission.
+    gpu_view_dirty_mark(span_va);
+    check(gpu_view_dirty_take(span_va), "gpu-view populate runtime: a walked verdict that was not spent is re-flagged");
+    gpu_view_dirty_forget(span_va);  // void: the device calls it when the texture leaves the walk
+    check(!gpu_view_dirty_take(span_va), "gpu-view populate runtime: a forgotten span has no verdict");
+    check(!gpu_view_dirty_arm(0, kPage64k) && !gpu_view_dirty_arm(span_va, 0),
+          "gpu-view populate runtime: a null or zero-byte span is refused");
+
+    set_gpu_view_populate_plan(GpuViewPopulatePlan{});
+    api.map(window, 2, nullptr);
+    check(api.free_pages(kPages, pages) == TRUE, "gpu-view populate runtime: free the delivery's pages");
+    VirtualFree(window, 0, MEM_RELEASE);
+}
+
 // docs/peer_port_movie.md, the implemented rank-4 port: the pure half of the per-submission refresh of a title-written
 // texture. The switch text, the bounded compare budget (round-robin and never starving an oversized texture), the
 // changed byte range and the row band it names, the step the walk takes against the guard-page tracker's verdict, and the
@@ -2311,6 +2521,7 @@ int main() {
     test_page_write_watch();
     test_layout_plan();
     test_gpu_view_pairing_table();  // docs/peer_port_movie.md section 11: the pure pairing rules
+    test_gpu_view_populate_slice();  // docs/peer_port_movie.md section 18: the pure population rules
     test_plane_refresh_plan();  // docs/peer_port_movie.md: the pure per-submission refresh rules
 
     if (alloc_default && free_default) test_default_alloc(alloc, free_mem, alloc_default, free_default);
@@ -2328,6 +2539,7 @@ int main() {
         test_first_touch_during_remap(physical);
         test_placeholders(physical);
         test_gpu_view_pairing_runtime(physical);  // docs/peer_port_movie.md section 11: the pair through the shim
+        test_gpu_view_populate_runtime(physical);  // docs/peer_port_movie.md section 18: the page-write hook
     }
 
     print_result();

@@ -752,6 +752,26 @@ int main() {
         expect(!frame_dump::content_cull_variant_enabled_from("n"), "a no cull variant value stays off");
         expect(frame_dump::content_cull_variant_enabled_from("1"), "a set cull variant switch arms");
         expect(frame_dump::content_cull_variant_enabled_from("true"), "any other non-zero value arms");
+        // docs/frame_capture.md section 10: PALMETTO_SAMPLED_CONTENT (the page-built fallback for a fetched T# with no
+        // created resource) and PALMETTO_SAMPLED_CONTENT_LOG (the armed draw's bounded fetched-input report). Both use
+        // the tree's switch_on idiom, so unset, empty, "0..." and "n..." stay off. The report the binder fills is a
+        // fixed bounded array that starts empty; the fallback's decision tables live in port/test/sampled_content_test.cpp.
+        expect(!frame_dump::sampled_content_enabled_from(nullptr), "an unset sampled-content switch stays off");
+        expect(!frame_dump::sampled_content_enabled_from(""), "an empty sampled-content value stays off");
+        expect(!frame_dump::sampled_content_enabled_from("0"), "a zero sampled-content value stays off");
+        expect(!frame_dump::sampled_content_enabled_from("no"), "a no sampled-content value stays off");
+        expect(frame_dump::sampled_content_enabled_from("1"), "a set sampled-content switch arms");
+        expect(frame_dump::sampled_content_enabled_from("yes"), "any other non-zero value arms the fallback");
+        expect(!frame_dump::sampled_content_log_enabled_from(nullptr), "an unset sampled-content log switch stays off");
+        expect(!frame_dump::sampled_content_log_enabled_from(""), "an empty sampled-content log value stays off");
+        expect(!frame_dump::sampled_content_log_enabled_from("0"), "a zero sampled-content log value stays off");
+        expect(frame_dump::sampled_content_log_enabled_from("1"), "a set sampled-content log switch arms");
+        {
+            const SampledContentReport report{};
+            expect(report.count == 0 && report.block_va == 0 && report.block_bytes == 0,
+                   "the binder's report starts empty");
+            expect(max_sampled_content_report == 8, "the report is bounded to eight T#s");
+        }
         // The measured pair (section 21): cull none, clockwise front; the key of that pair is 0.
         expect(frame_dump::content_cull_variant_cull_mode == 0u, "the measured cull mode is NONE");
         expect(!frame_dump::content_cull_variant_front_ccw, "the measured front face is clockwise");

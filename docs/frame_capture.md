@@ -881,3 +881,103 @@ Limits and next falsifiers:
    so a texture that is only black where it was sampled is not mistaken for an empty one.
 8. `port/src/vulkan_replay.h`'s incremental replay path is unchanged: with every switch unset the recorded command
    stream, submission count and present path are byte-identical to the build before this increment.
+
+## 10. The sampled-content fallback: building a fetched T# from the title's pages
+
+The binder of section 7 gives a fetched T# a layer image only when its console address names a title-placed resource
+(`placed_resources`, the slot-133 creations). The measured failure of that path is the other case: the compose pass's
+published matrix block names a T# whose address has **no created resource at all**, so the binder logs it and leaves the
+shader sampling the null binding. `PALMETTO_SAMPLED_CONTENT=1` adds the fallback the frontier names: if the title's
+pages at that console address are host-readable, build a committed layer image from them in the T# format (row-major,
+linear subresource 0 only) and bind it in set 0, once per address.
+
+### 10.1 What each half does
+
+**Replay side** (`port/src/vulkan_replay.h`, `port/test/frame_dump_test.cpp`): the switch parsers
+`frame_dump::sampled_content_enabled_from` / `sampled_content_log_enabled_from`, the bounded `SampledContentReport` the
+binder fills, the changed call site (the binder now also runs when only `PALMETTO_SAMPLED_CONTENT` is on, so the
+fallback has a path), and `frame_dump::print_sampled_content`, the `PALMETTO_SAMPLED_CONTENT_LOG` per-draw line. The
+report is a fixed array on the stack; the replay never allocates for it and never prints more than eight draws.
+
+**Pure half** (`port/src/sampled_content.h`, CTest `sampled_content`): `format_facts` (the row-major colour formats and
+the named families it refuses: BC, depth/stencil, fmask, media/YCbCr), `plan_image` (the 2D/mip-0/layer-0/single-sample
+rule, the 64 MiB row-major bound, the exact row bytes and byte count), `fallback_decision` (created resource >
+host-readable pages > named refusal), `cache_refusal` (the bounded per-address cache admission rule) and
+`sample_bytes` (the 128x128 mean/min/max/non-black window the bind log prints). No Vulkan call, no OS call.
+
+**Device half** (`port/shims/d3d12_vulkan_device.cpp`, inside `DeviceState::bind_fetched_textures` and the private
+helpers next to it): for a fetched T# with no created resource, `bind_sampled_content` decides with `plan_image`, reads
+the pages with `read_sampled_content_pages`, uploads with `VK_EXT_host_image_copy` (no queue submission inside the
+replay's prepare), binds with the same `bind_image` path a created resource takes, and caches the image by address
+(eight addresses / 96 MiB). `read_sampled_content_pages` tries, in order: an arena stand-in for a console range the
+layer mirrors (`VulkanContext::console_va_span`), the GPU-view pair's CPU reservation (`rt::xmem::gpu_view_resolve`, the
+same answer the placed-texture import reads through), and committed title memory at the address itself. Unreadable
+pages are zero-filled and counted; an all-zero window refuses the bind (the placed import's content gate) so a later
+armed draw retries instead of pinning a black image.
+
+### 10.2 Switches (off by default)
+
+| switch | default | effect |
+|---|---|---|
+| `PALMETTO_SAMPLED_CONTENT` | off | the device builds and binds a page-built layer image for a fetched T# with no created resource, once per address, bounded and cached; the replay calls the fetched-T# binder on the armed draw even without `PALMETTO_TEXTURE_BIND_FETCHED` |
+| `PALMETTO_SAMPLED_CONTENT_LOG` | off | the replay prints the armed draw's fetched T# addresses, formats, extents, byte sizes, bound state and the published block's V#/matrix dwords (bounded to eight draws); the report also makes the binder rescan a block it has seen, so a later armed draw still reports |
+
+With both unset the recorded command stream, the binder call condition and every log line are unchanged: the only
+default-path edits are the binder signature (a null report pointer) and the report reset.
+
+### 10.3 The arm and the acceptance numbers
+
+Survival base from the round-48/83 rounds (see `boot_arm.ps1 -Light`), plus:
+
+```
+PALMETTO_GPU_VIEW_PAIR=1 PALMETTO_TEXTURE_IMPORT=1 PALMETTO_XG_LAYOUT=linear
+PALMETTO_TEXTURE_BIND_FETCHED=1 PALMETTO_SAMPLED_CONTENT=1 PALMETTO_SAMPLED_CONTENT_LOG=1
+PALMETTO_FRAME_DUMP_SAMPLE=1 PALMETTO_READBACK_AT_DRAW=752,1500,2500,3500 PALMETTO_READBACK_FULL=1
+```
+
+Arm: `D:\leonida-work\fsrstable\boot_arm.ps1 -Light -TimeoutSec 150 -Who <name> -Tag <tag> -ExtraEnv '<env>|...'`.
+Read the ledger and `stderr.log` of the boot directory it prints.
+
+Acceptance, in order:
+
+1. **Non-black bytes at the sampled T#** (the first number this increment exists to produce): a
+   `[rt] d3d12: sampled content bind: title VA 0x... format ...: <bytes> B (<row> B/row, <n> B unreadable); 128x128
+   window mean ... , min ..., max ..., non-black X/Y` line with `non-black > 0` and a non-zero `max`. That is the
+   sampled content, measured before any GPU work; a refusal line instead names why (all-zero pages, unreadable pages,
+   unsupported T# shape, cache budget), which is the next falsifier.
+2. **The same T# bound in the per-draw log**: `[rt] replay: sampled content: T# block +0x.. title VA 0x.. format ..
+   <w>x<h>: BOUND (fallback, built from the pages)`, and the draw's `matrix A (block + 0x00)` dwords non-zero (the
+   shader's fetched V# scalar words). On the draw that built the image the log says so on the next armed draw as
+   `BOUND (fallback cache hit)`; a bindless flush happens before the lists are prepared, so the built image is visible
+   to the **next** submission, not the draw that built it.
+3. **The display readback follows**: the `render-target readback [draw <later> ...]` of an armed draw after the bind
+   is no longer `mean 0 0 0, non-black 0/...`, and a presenter capture in the same boot is not mean rgb 0 0 0.
+
+### 10.4 What a negative means
+
+* `not built: the title pages at this address are all zero (nothing to sample yet)` - the address is a page the title
+  never produced on the CPU side; the T# is real but its producer is the missing piece, exactly the frontier
+  `docs/frame_capture.md` section 7 recorded. Binding it would have uploaded 33 MB of zeros.
+* `not built: ... not committed/readable` / `GPU-view reservation with no paired CPU reservation` - the pages are not
+  in this process; the GPU-view pairing switch or the producer is the gap.
+* A bind line with `non-black > 0` and an unchanged display readback - the T# is not what the compose pixel shader
+  actually samples at that draw (section 7's offline trace resolved its one texture from the table slot, and the
+  fetched-window scan is a heuristic over the block), or the composition arithmetic still cancels it. Both are
+  separated by step 2's per-draw log.
+
+### 10.5 Limits
+
+* Subresource 0 only (mip 0, layer 0), 2D only, one sample, row-major uncompressed formats. A mipmapped, layered,
+  multisampled, 3D or block-compressed T# is refused by name: the console's linear subresource order for those shapes
+  is not measured, and guessing it would upload a wrong image.
+* One image per console address (eight addresses, 96 MiB). A second T# shape at an already-bound address is refused
+  rather than shadowing the first. Cached images live for the process (bounded, not freed at device teardown); the
+  switch is diagnostic.
+* The upload needs `VK_EXT_host_image_copy` for the T#'s format; without it the T# keeps the null binding and the log
+  says so. No queue submission is made while the replay prepares one.
+* The bind takes effect at the next bindless-set flush (the next submission), as every set-0 registration the shim adds
+  during prepare does.
+* Bounded and readable-only: the statistics read at most 128x128 texels of the built bytes, and the logs stop after 16
+  binds/refusals and eight draws.
+* Tests: CTest `sampled_content` (the pure tables above) and the `frame_dump` case that pins the two switch parsers and
+  the empty report. Neither needs a GPU, a Vulkan loader or game data.

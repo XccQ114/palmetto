@@ -2228,3 +2228,18 @@ emulation while the image's module TLS index is 6. Setting the raw block's byte 
 update's real per-thread state lives in the loader's TLS emulation, not in that block. The next increment is to write
 through the loader's TLS emulation for index 6 (or run the update from a title thread whose embedded TLS was installed
 by the title itself), then re-check the loading word and the session-3 record.
+
+### 20.28 The loader TLS block is the right one; the update body runs and then faults on title-owned state
+
+`menus-r75`/`r76`: the loader's /GA view is found at `TEB->TlsSlots[2]`; `view[0] == view[6]` is the image's real TLS block
+(byte 8 already 1). Driving the update through that block:
+
+- byte 8 left at 1 (`r75`): the update executes with the gate `0x00 -> 0x01` and faults at `game+0xB87495` read
+  `0x1F100000100` at 62.7 s;
+- byte 8 set to 0 so the update's own per-thread initialiser runs (`r76`): the initialiser executes (stage-3 pump lines
+  appear), then faults at `game+0x5DB1F48` read `0xA82A` at 68.3 s.
+
+So the block choice and the initialiser flag are now right; the remaining fault is the update body consuming title-owned
+state (content/heap pointers) that only the title's own loading thread holds. Simulating the update from the media-tick
+thread cannot substitute for that thread. Next: hook the update's natural call site (or the loading thread's tick) so
+the body runs on the thread that owns the state, rather than calling it from the pump/display thread.

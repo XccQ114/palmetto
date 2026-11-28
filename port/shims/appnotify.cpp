@@ -436,7 +436,39 @@ void loading_tick() {
                         }
                     }
                 }
-                if (tls_array && tls_array[index]) {
+                // The loader rewrites the image's index-0 TLS reads to its own /GA view in TEB->TlsSlots: view[0]
+                // and view[module index] are this thread's real block. Prefer that block over the raw template one.
+                std::uint8_t* loader_block = nullptr;
+                {
+                    auto** tls_slots = reinterpret_cast<void**>(__readgsqword(0x30) + 0x1480u);
+                    for (int slot = 0; slot < 8; ++slot) {
+                        auto** view = reinterpret_cast<void**>(tls_slots[slot]);
+                        if (!view || !view[0] || index >= 64) continue;
+                        auto* candidate = static_cast<std::uint8_t*>(view[index]);
+                        if (candidate && candidate == static_cast<std::uint8_t*>(view[0])) {
+                            loader_block = candidate;
+                            static std::atomic<bool> logged_view{false};
+                            if (!logged_view.exchange(true))
+                                std::fprintf(stderr,
+                                             "[rt] appnotify pump: loader TLS view slot %d at %p, image block %p (index "
+                                             "%u)\n",
+                                             slot, static_cast<void*>(view), static_cast<void*>(candidate), index);
+                            break;
+                        }
+                    }
+                }
+                if (loader_block) {
+                    const unsigned before = loader_block[8];
+                    // Keep the byte 0: the update body calls its per-thread initialiser when it sees 0, and the measured
+                    // block is already 1 (so the initialiser was skipped by the title too). A run with 0 lets the
+                    // initialiser run on this thread, which is what the crash at game+0xB87495 (stale per-thread
+                    // pointer) suggests is missing.
+                    loader_block[8] = 0;
+                    std::fprintf(stderr, "[rt] appnotify pump: loader TLS block %p byte8 %u -> 0 (initialiser path)\n",
+                                 static_cast<void*>(loader_block), before);
+                    std::fflush(stderr);
+                }
+                if (tls_array && tls_array[index] && !loader_block) {
                     // The title's TLS callbacks are the thread-attach half of its runtime init; a bare template block is
                     // not enough (the measured crash at game+0x43ADFB0 comes from running title code on a thread whose
                     // callbacks never ran). Call them once for this thread before the update body.

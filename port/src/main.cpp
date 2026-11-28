@@ -9894,6 +9894,136 @@ void start_bink_witness(std::uint8_t* base, std::size_t size) {
 
 }  // namespace
 
+// ---- PALMETTO_TITLE_SUBSCRIBER_START: bounded one-shot dispatch of the loading manager's queued subscriber starts ---
+// The media-tick trampoline below calls this right after pump_tick (the app-state delivery) on the title's own media
+// thread. The switch is off by default: with it unset the trampoline emits no second call and this block is inert.
+// The guard/parse path is palmetto::title_frontier::plan_subscriber_starts() in title_frontier_patch.h (GPU-free test:
+// port/test/title_frontier_patch_test.cpp); this file only holds the state, the guarded reader and the dispatch.
+namespace {
+
+struct TitleSubscriberStartState {
+    std::atomic<bool> armed{false};
+    std::atomic<bool> finished{false};
+    std::atomic<std::uintptr_t> image{0};
+    std::atomic<std::size_t> image_size{0};
+    std::atomic<unsigned> calls{0};
+    std::atomic<std::uint64_t> last_wait_log_ms{0};
+};
+
+TitleSubscriberStartState g_title_subscriber_start;
+
+bool title_subscriber_start_read(void*, std::uintptr_t address, void* out, std::size_t bytes) noexcept {
+    return executor_watch_read_block(address, out, bytes);
+}
+
+// Calls the entry dispatch thunk (image+0x22FDDE0 as validated by the plan) with the entry as its this pointer. No
+// C++ object is alive here, so the __try is legal; a fault is reported and the mechanism stops instead of retrying.
+unsigned long title_subscriber_start_dispatch(std::uintptr_t function, std::uintptr_t entry) noexcept {
+    __try {
+        reinterpret_cast<void (*)(std::uintptr_t)>(function)(entry);
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
+    }
+}
+
+void title_subscriber_start_tick() noexcept {
+    TitleSubscriberStartState& state = g_title_subscriber_start;
+    if (!state.armed.load(std::memory_order_relaxed) || state.finished.load(std::memory_order_relaxed)) return;
+    auto* image = reinterpret_cast<std::uint8_t*>(state.image.load(std::memory_order_relaxed));
+    const std::size_t image_size = state.image_size.load(std::memory_order_relaxed);
+    if (!image || image_size == 0) return;
+    // The two named gates: loading word >= 2 and the measured app-state-delivery witness session word >= 3.
+    const std::uint64_t now = GetTickCount64();
+    if (!palmetto::title_frontier::subscriber_start_ready(image, image_size)) {
+        // Rate-limited witness for the measured ~2 s between loading 2 and the app-state delivery: the switch must
+        // not call the start before the delivery.
+        if (image_size > palmetto::title_frontier::kSessionStateRva + sizeof(std::uint32_t)) {
+            std::uint32_t loading = 0;
+            std::uint32_t session = 0;
+            std::memcpy(&loading, image + palmetto::title_frontier::kLoadingWordRva, sizeof loading);
+            std::memcpy(&session, image + palmetto::title_frontier::kSessionStateRva, sizeof session);
+            std::uint64_t last = state.last_wait_log_ms.load(std::memory_order_relaxed);
+            if (loading >= palmetto::title_frontier::kLoadingWordReady && now - last >= 10000 &&
+                state.last_wait_log_ms.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "[rt] title subscriber start: loading %u session %u: waiting for the app-state-delivery "
+                             "witness (session >= %u)\n",
+                             loading, session, palmetto::title_frontier::kSessionStateAppStateDelivered);
+                std::fflush(stderr);
+            }
+        }
+        return;
+    }
+    palmetto::title_frontier::MemoryReader reader{nullptr, &title_subscriber_start_read};
+    const palmetto::title_frontier::SubscriberStartPlan plan =
+        palmetto::title_frontier::plan_subscriber_starts(image, image_size, reader);
+    if (!plan.ok) {
+        std::fprintf(stderr, "[rt] title subscriber start: NOT dispatched: %s\n", plan.reason);
+        std::fflush(stderr);
+        state.finished.store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (plan.starts == 0) {
+        std::uint64_t last = state.last_wait_log_ms.load(std::memory_order_relaxed);
+        if (now - last >= 10000 &&
+            state.last_wait_log_ms.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+            std::uint32_t loading = 0;
+            std::uint32_t session = 0;
+            std::memcpy(&loading, image + palmetto::title_frontier::kLoadingWordRva, sizeof loading);
+            std::memcpy(&session, image + palmetto::title_frontier::kSessionStateRva, sizeof session);
+            std::fprintf(stderr,
+                         "[rt] title subscriber start: loading %u session %u, manager image+0x%x lists %u loading "
+                         "operation(s) but no queued subscriber start; waiting\n",
+                         loading, session, palmetto::title_frontier::kSubscriberManagerRva, plan.operations);
+            std::fflush(stderr);
+        }
+        return;
+    }
+
+    unsigned dispatched = 0;
+    for (unsigned i = 0; i < plan.starts; ++i) {
+        const palmetto::title_frontier::SubscriberStartCall& call = plan.calls[i];
+        bool duplicate = false;
+        for (unsigned k = 0; k < i; ++k) {
+            if (plan.calls[k].entry == call.entry && plan.calls[k].subscriber == call.subscriber) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        const unsigned long exception = title_subscriber_start_dispatch(call.dispatch, call.entry);
+        if (exception != 0) {
+            std::fprintf(stderr,
+                         "[rt] title subscriber start: entry %p dispatch faulted (exception 0x%lx) after %u "
+                         "call(s); one-shot, stopping\n",
+                         reinterpret_cast<void*>(call.entry), exception, dispatched);
+            std::fflush(stderr);
+            state.finished.store(true, std::memory_order_relaxed);
+            return;
+        }
+        ++dispatched;
+        state.calls.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "[rt] title subscriber start: dispatched entry %p subscriber %p vtable %p start image+0x%x "
+                     "flag 0x%02x; the start resets image+0x%x and submits the stream job\n",
+                     reinterpret_cast<void*>(call.entry), reinterpret_cast<void*>(call.subscriber),
+                     reinterpret_cast<void*>(call.vtable), palmetto::title_frontier::kSubscriberStartRva,
+                     static_cast<unsigned>(call.flag),
+                     palmetto::title_frontier::kLoadingRecordRva);
+        std::fflush(stderr);
+    }
+    state.finished.store(true, std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "[rt] title subscriber start: one-shot dispatch finished: %u queued start(s) from manager %p "
+                 "container %p (total %u call(s))\n",
+                 dispatched, reinterpret_cast<void*>(plan.manager), reinterpret_cast<void*>(plan.container),
+                 state.calls.load(std::memory_order_relaxed));
+    std::fflush(stderr);
+}
+
+}  // namespace
+
 int wmain(int argc, wchar_t** argv) {
     std::filesystem::path image, game_dir, overlay_dir, mods_dir;
     uint32_t archetype_lookup_rva = 0;  // --archetype-lookup RVA[,ARG]: the game's archetype lookup by hash
@@ -10132,6 +10262,35 @@ int wmain(int argc, wchar_t** argv) {
             std::fflush(stderr);
         }
 
+        // PALMETTO_TITLE_SUBSCRIBER_START=1: arm the bounded subscriber-start dispatcher. It is a second call in the
+        // media-tick trampoline below, after pump_tick() has delivered the app-state change; the switch has no effect
+        // unless PALMETTO_TITLE_APPSTATE_TRAMPOLINE=1 also patches that trampoline. Off by default: one getenv.
+        const bool title_subscriber_start_on =
+            palmetto::title_frontier::switch_enabled(std::getenv("PALMETTO_TITLE_SUBSCRIBER_START"));
+        if (title_subscriber_start_on) {
+            if (!palmetto::title_frontier::switch_enabled(std::getenv("PALMETTO_TITLE_APPSTATE_TRAMPOLINE"))) {
+                std::fprintf(stderr,
+                             "[rt] title subscriber start: NOT armed: the media-tick trampoline "
+                             "(PALMETTO_TITLE_APPSTATE_TRAMPOLINE=1) is not installed\n");
+                std::fflush(stderr);
+            } else {
+                g_title_subscriber_start.image.store(reinterpret_cast<std::uintptr_t>(main_module.base),
+                                                     std::memory_order_relaxed);
+                g_title_subscriber_start.image_size.store(main_module.size, std::memory_order_relaxed);
+                g_title_subscriber_start.armed.store(true, std::memory_order_relaxed);
+                std::fprintf(stderr,
+                             "[rt] title subscriber start: armed after the media-tick app-state delivery: loading word "
+                             "image+0x%x >= %u and session word image+0x%x >= %u dispatch each queued loading "
+                             "subscriber start once (manager image+0x%x, container +0x%x)\n",
+                             palmetto::title_frontier::kLoadingWordRva, palmetto::title_frontier::kLoadingWordReady,
+                             palmetto::title_frontier::kSessionStateRva,
+                             palmetto::title_frontier::kSessionStateAppStateDelivered,
+                             palmetto::title_frontier::kSubscriberManagerRva,
+                             palmetto::title_frontier::kSubscriberManagerContainerOffset);
+                std::fflush(stderr);
+            }
+        }
+
         // PALMETTO_TITLE_APPSTATE_TRAMPOLINE=1: call the registered app-state handler on the title's own per-frame
         // thread by trampolining the boot-media tick entry image+0x24846D0. The tick prologue is 19 bytes
         // (8 pushes + sub rsp,0xa8), so the entry is patched with a 14-byte absolute jump + NOP padding; the
@@ -10167,6 +10326,14 @@ int wmain(int argc, wchar_t** argv) {
                 bytes({0x48, 0xB8});
                 imm64(reinterpret_cast<std::uint64_t>(&rt::shims::appnotify::pump_tick));
                 bytes({0xFF, 0xD0});                                              // call rax
+                if (title_subscriber_start_on) {
+                    // PALMETTO_TITLE_SUBSCRIBER_START=1: after the app-state delivery in pump_tick, dispatch the
+                    // loading manager's queued subscriber starts once each. The function gates itself on the loading
+                    // and session words, so it is inert until the title reaches the measured window.
+                    bytes({0x48, 0xB8});
+                    imm64(reinterpret_cast<std::uint64_t>(&title_subscriber_start_tick));
+                    bytes({0xFF, 0xD0});                                          // call rax
+                }
                 bytes({0x48, 0x83, 0xC4, 0x28});                                  // add rsp,0x28
                 bytes({0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58});  // pop r11 r10 r9 r8 rdx rcx rax
                 bytes({0x9D});                                                    // popfq

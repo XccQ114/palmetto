@@ -2296,3 +2296,128 @@ So the address-space half of the peer mechanism is now wired and reading title m
 still hold zero pages (the loader content path) or are consumed by a compose pass whose colour output is zero. The next
 measurement is a readback of one imported 4K placed texture itself (not the display target) to separate empty pages from
 the colour path.
+
+### 20.32 The queued subscriber starts are dispatched from the media-tick trampoline (opt-in, bounded)
+
+**Status: implemented in the working tree, off by default, GPU-free guard test; the arm below is the first boot of the
+mechanism.** Section 20.22 measured the wall: in the survival base the loading update stops after loading phase 2, so
+the loading manager's queued subscriber start 0x2355DD0 is never dispatched, the session-3 record is never reset by
+the start, and the stream job that writes the completion dword is never created. The previous increments drove the
+loading update from the media-tick thread and found the TLS gate (0x2257700 runs no body without the title's own
+per-thread state), so the remaining natural edge is the manager's own dispatch list, called directly from a title
+thread that already runs. PALMETTO_TITLE_SUBSCRIBER_START=1 adds a second call to the existing app-state trampoline:
+after pump_tick() has returned (the app-state delivery has run on that title thread), it reads the measured loading
+and session words and dispatches each queued start entry once.
+
+**The manager and the walk's parameter.** The streaming manager object is the image-resident object at
+image+0x7455F40 (section 14.4): 0x14EABB0 loads that address into rbx/rcx (0x14EABD7, 0x14EABDE, 0x14EABF9) and
+calls its vtable slot +0xE8 with the object as this (0x14EACDF). The +0xE8 method's body at 0xCAB0F0 keeps the object
+in rsi and calls 0x31F670 on rsi+0x9FC30 (0xCAB13E), the manager's loading-operation container. 0x31F670 ->
+0x51D9800 iterates the container's record array ([container+0x20], u16 count at +0x28, 0x10-byte records, object
+pointer at record+8); 0x51D98F0 requires object vtable +0x30 == image+0x5926E0 and passes object+0x18 to 0x51D9990,
+which reads the operation state object at object+0x28; 0x31F700 reads the state dword at state+0x10 and, when it is 1,
+calls state->vtable+0x20 - the subscriber walk 0x5AB58E0 with the state object as its manager. The walk owns the list
+at manager+0x40 (u16 queued starts +0x48, u16 queued completions +0x4a, entries 0x68 bytes) and calls each start
+entry's function pointer at entry+0x50 with the entry as this (0x5AB5907..0x5AB591B). The measured entry dispatch is
+0x22FDDE0: subscriber at entry+0, inline event payload at entry+8, flag at entry+0x24; 0x22FE3F0 then loads the
+subscriber vtable and calls slot +0x68. On this image the subscriber vtable image+0x61B2790 holds image+0x2355DD0 at
++0x68 and image+0x2355D40 at +0x60 (read from .rdata), so dispatching entry+0x50 per queued start is exactly the
+title's own subscriber start.
+
+**The mechanism.** port/src/title_frontier_patch.h adds a pure guard/parse helper, plan_subscriber_starts(), and
+port/src/main.cpp calls it from the media-tick trampoline as a second call after pump_tick() (only when both switches
+are on). The switch is inert unless PALMETTO_TITLE_APPSTATE_TRAMPOLINE=1 installs the trampoline; it refuses by name at
+startup otherwise. The helper takes a guarded reader (the runtime passes executor_watch_read_block, i.e. VirtualQuery +
+SEH) and returns either a plan of validated {entry, subscriber, vtable, start, dispatch, flag} calls or a named
+refusal with no calls. The caller wraps each entry dispatch in __try/__except, so a fault is logged and the mechanism
+stops instead of killing the boot; after one batch it marks itself finished (one-shot per entry for the process).
+
+| guard | constant / check | falsifier (what would prove the guard wrong) |
+|---|---|---|
+| loading gate | loading word image+0x7453ED0 u32 >= 2 | a dispatcher log before the loading word reaches 2 |
+| app-state witness | session word image+0x98F828C u32 >= 3 (the measured post-delivery state; the loading word reaches 2 about 2 s earlier) | a dispatch before the app-state change is delivered; or no dispatch after session 3 in an arm that reaches it |
+| manager constructed | qword image+0x7455F40 non-zero and inside SizeOfImage | a zero/out-of-image vtable accepted by the helper (tested synthetically) |
+| image bounds | manager at image+0x7455F40, container at +0x9FC30, both inside SizeOfImage | a log line with an address outside the mapping |
+| container count | u16 count <= 64; 0 means wait, not refuse | a dispatch with a count of 0 or above 64 |
+| container record | object pointer non-zero, readable, object vtable inside the image | a crash from a bad record pointer instead of a refusal |
+| queued byte | object+0x3a != 0 (0x51D9950 returns false and the caller skips the operation when it is 0) | a dispatch of an operation the title's own caller skips |
+| operation type | object vtable +0x30 == image+0x5926E0; other object types are skipped | a non-matching operation accepted (tested synthetically) |
+| operation state | state dword state+0x10 == 1 (the state 0x31F700 dispatches); state 4 is not the walk | a walk dispatch on state != 1 |
+| list header | list pointer readable; start count <= 64; completion count <= 64; list non-null | a null list accepted or a count above 64 |
+| entry dispatch | entry +0x50 == image+0x22FDDE0 | an entry calling an unknown function pointer |
+| walk this-address | (list + 0xf + index*0x68) & ~0xf == entry (0x5AB58E0 passes that aligned pointer) | a dispatch on a this-pointer that is not the entry base |
+| subscriber | subscriber non-null, vtable inside the image, vtable +0x68 == image+0x2355DD0 | a dispatch whose vtable slot is not the measured start |
+| one-shot | first batch marks the state finished | two dispatcher batches in one boot |
+| fault | each dispatch in __try/__except | the process dies in the dispatch without the fault line |
+
+**Arm.** This slice did not build or boot the tree (the team rule for this push is no repository/build edit); the lead
+applies the diff against d032b36bc, rebuilds the shared palmetto.exe and runs the arm. Append to the survival-base and
+content-switch ExtraEnv:
+
+    PALMETTO_TITLE_SUBSCRIBER_START=1|PALMETTO_POKE_LOG=2355dd0,22310d0,2355d40,5862370|PALMETTO_SLOT_WATCH=4|PALMETTO_DS_RECORD=1000,100
+
+with the survival base exactly as the round-22 brief lists it and the current content switch pair
+(PALMETTO_GPU_VIEW_PAIR=1|PALMETTO_TEXTURE_IMPORT=1 in the section 20.31 environment). One boot, 180 s, one at a time
+under the shared boot lock:
+
+    & D:\leonida-work\fsrstable\boot_arm.ps1 -Light -TimeoutSec 180 -Who <name> -Tag title-subscriber-start-F -ExtraEnv '<survival base + content switches|PALMETTO_TITLE_SUBSCRIBER_START=1|PALMETTO_POKE_LOG=2355dd0,22310d0,2355d40,5862370|PALMETTO_SLOT_WATCH=4|PALMETTO_DS_RECORD=1000,100>'
+
+Expected lines (values are pointers/times, not game data):
+
+    [rt] title subscriber start: armed after the media-tick app-state delivery: loading word image+0x7453ed0 >= 2 and session word image+0x98f828c >= 3 dispatch each queued loading subscriber start once (manager image+0x7455f40, container +0x9fc30)
+    [rt] appnotify trampoline: image+0x24846d0 patched (19 bytes -> trampoline ..., pump_tick ...)
+    ...
+    [rt] title subscriber start: loading 2 session 1: waiting for the app-state-delivery witness (session >= 3)
+    [rt] title subscriber start: loading 2 session 3, manager image+0x7455f40 lists 0 loading operation(s) but no queued subscriber start; waiting
+    [rt] title subscriber start: dispatched entry <entry> subscriber <subscriber> vtable <game+0x61b2790> start image+0x2355dd0 flag 0x..; the start resets image+0x78ac9c8 and submits the stream job
+    [rt] title subscriber start: one-shot dispatch finished: 1 queued start(s) from manager <image+0x7455f40> container <image+0x7555b70> (total 1 call(s))
+
+Beyond that, the execution probes name the start 0x2355DD0 and the record reset 0x22310D0 once each (the start's
+first statement), and the slot-4 watch prints the reset's zero store into image+0x78ACB20. The success condition is
+the next nonzero completion store from 0x5862370 (or the subscriber completion 0x2355D40), the session word moving past
+3, and the page/movie owners starting - the content path this record gates. If the start and reset hits appear but
+image+0x78ACB20 stays 0 through the whole session-3 window, the next wall is the async stream's manager-table open gate
+(sections 14.5 and 15.6), not the missing start; that separates this mechanism's claim from the stream's own open
+state. The line "[rt] title subscriber start: loading 2 session 1: waiting for the app-state-delivery witness
+(session >= 3)" is the expected ~2 s window between loading 2 and the delivery. The later line "[rt] title subscriber
+start: loading 2 session 3, manager image+0x7455f40 lists 0 loading operation(s) but no queued subscriber start;
+waiting" is the expected negative when the manager container is empty after session 3 (and the falsifier for the
+"queued" assumption if it persists with the container empty).
+
+**Tests and gates.** port/test/title_frontier_patch_test.cpp gains 93 synthetic checks (the whole suite exits 0, 0
+failures) covering the loading/session gate, the discovery arithmetic, a one-entry happy path at the 0x68 stride with the walk this-address guard, and
+one falsifier per guard in the table above (null reader, short image, zero/out-of-image manager vtable, empty
+container, count 65, null/unreadable array, an unqueued operation, out-of-image operation vtable, another object type,
+state 4, an entry whose walk this-address is not the entry, null subscriber, out-of-image subscriber vtable, wrong start slot, wrong dispatch thunk, start/completion
+counts above 64, null list, unreadable subscriber). The registry test passes with one more switch than the tree HEAD carries ("opt_in_switches: PASS (..., <rows>
+switches ...)"); its hardcoded census is updated by the same diff because the new switch name is one more row and one
+more include-reachable site. On a shared tree that already carries other new switches, add one to that tree's current
+kSwitchCount / exact_one / wired values. port/src/main.cpp compiles cleanly with the tree's flags (only the pre-existing
+warnings). No test target is added to the runtime: with the switch unset there is one cached getenv, no extra
+trampoline bytes and no call; the default path is unchanged.
+
+### 20.32 The big port push: title bytes are readable, but no draw consumes them yet
+
+Team push (agents A/B/C/E/F/G on the merged tree, HEAD `50426e074` + subscriber patch):
+
+- **Slot-70 address texture views (A) actually read title content.** With `PALMETTO_SLOT70_TEXVIEW=1` the 60 startup
+  texture-shaped slot-70 publications decode `record+0x28`, create/reuse a committed texture at the title bytes and
+  publish the layer T# at the destination. `PALMETTO_SLOT70_TEXVIEW_READBACK=1` measured **52 T#s published, 46 with
+  non-black content**: the 256x128 R8 UI atlas at title VA reads `mean 161 min 98 max 255, non-black 16384/16384`, the
+  1x1 arrays 47..255 (some zero), the 128x1 A8/1d strips 37..255 and 512/512. This is the first non-black title-owned
+  content the port has ever read.
+- **The GPU-view population half (B) is live but has no population:** the pair is recorded and console VAs resolve to
+  the paired CPU reservation, but no pair-resolved texture imports (all-zero head or uncommitted), so the refresh walk
+  tracks 0 textures. Import cap raised under `PALMETTO_TEXTURE_IMPORT_MAX`.
+- **The sampled-content binder (C)** binds fetched T#s from the pair pages under `PALMETTO_SAMPLED_CONTENT=1`, but the
+  armed draws' fetched-matrix block never has a T# key in this window, so the binder never fired (`0` bind lines) and
+  every 4K readback/presenter capture stayed mean 0/0/0.
+- **The subscriber start (F)** (`PALMETTO_TITLE_SUBSCRIBER_START=1`) found the loading manager/list and armed, but the
+  one arm that reached the dispatch crashed the title with an execute at 0x0; the streamed completion is still missing.
+- **The UI/page/movie producers (G)** are still never scheduled: page owners 0 hits, RBF0 only pre-stage, rect-fill and
+  transform-copy 0, movie layer/player/decode 0, and the session-3 record never completes. Two arms crashed in the
+  content-missing upload worker (`game+0x5151E29`).
+
+So the port now *reads* the title's UI atlas bytes and can publish them as T#s, but the title's own UI draws never run
+to sample them. The remaining gate is the streamed-loading content producer (session-3 record completion -> page flow),
+not the descriptor/image path.

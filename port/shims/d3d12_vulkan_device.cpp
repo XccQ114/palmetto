@@ -6027,7 +6027,24 @@ void DeviceState::import_placed_textures() {
     }
     std::vector<Resource*> retry;
     for (Resource* resource : pending) {
-        if (resource->import_placed_pages()) {
+        // A texture made by the slot-70 address-view path can also be queued for the ordinary placed import; a malformed
+        // or unsupported description there threw std::length_error out of the import and killed the boot at 7.2 s
+        // (menus-r83e). Keep the boot alive: a thrown import is a named skip, not a fatal error.
+        bool retry_needed = false;
+        try {
+            retry_needed = resource->import_placed_pages();
+        } catch (const std::exception& error) {
+            static std::atomic<unsigned> thrown{0};
+            if (thrown.fetch_add(1, std::memory_order_relaxed) < 8)
+                std::fprintf(stderr, "[rt] d3d12: placed texture import threw (%s); the resource stays a committed stand-in\n",
+                             error.what());
+        } catch (...) {
+            static std::atomic<unsigned> thrown_unknown{0};
+            if (thrown_unknown.fetch_add(1, std::memory_order_relaxed) < 8)
+                std::fprintf(stderr, "[rt] d3d12: placed texture import threw an unknown exception; the resource stays "
+                                     "a committed stand-in\n");
+        }
+        if (retry_needed) {
             retry.push_back(resource);  // keep the shim's reference for the next submission
             continue;
         }

@@ -2023,3 +2023,25 @@ executable trampoline that calls the registered app-state handler once on that t
 prologue. The title-side entries to use are the media tick `0x24846D0` (its call sites) or the frame loop
 `0x1D109C9`/`0x661E0`; the trampoline must be installed from `main.cpp` after the image map, with full byte validation
 and an opt-in switch. No menu pixel is claimed; the pump-hook switch stays off by default.
+
+### 20.18 The in-image trampoline works: the app-state handler runs on the title's media-tick thread
+
+`PALMETTO_TITLE_APPSTATE_TRAMPOLINE=1` (`port/src/main.cpp`) patches the boot-media tick entry `image+0x24846D0`: its
+19-byte prologue (eight pushes + `sub rsp,0xa8`) is validated byte-for-byte, replaced with a 14-byte absolute jump plus
+NOP padding to a `VirtualAlloc` trampoline that saves the volatile state, calls
+`rt::shims::appnotify::pump_tick()` and replays the displaced prologue before jumping back to `image+0x24846E3`.
+
+Measured (`boot-menus-r45-tramp`, 240 s ALIVE): the installer logs `image+0x24846d0 patched (19 bytes -> trampoline
+...)`; at 60 s `pump_tick` runs **on the title's media-tick thread**, the producer/dispatcher/handler chain runs there,
+the handler sets the event bit, the state-2 item sets AD=1, the callback returns, and the gate is restored
+(`0x20 -> 0x02`). The very next present attestation reads **`gate 0x10 keys 0x1/0x1; body-present-pass`** - the title's
+own tick opened AC and the body took its present pass on the title thread, the flow every earlier arm could only force.
+
+After that one pass the present attestation falls back to `keys 0x1/0x0; body-exits-on-keys`, presentations freeze at
+994 and body entries at 1,499: the present-side frame-consumption handshake (the event/semaphore chain around
+`0x1471B9078`, the frame token bridge and the semaphores `0x718`/`0x720`) stops the loop after the first pass. All
+captures remain mean RGB 0/0/0.
+
+**Next:** the present-side completion of that first pass - what `0x1471B9078`/the frame token bridge expects, and whether
+the presenter's frame-consumption event reaches the title - rather than the producer edge, which is now verified on the
+title's own thread.

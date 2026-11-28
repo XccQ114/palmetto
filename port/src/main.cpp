@@ -45,6 +45,7 @@
 #include "audio_submit_probe.h"
 #include "pe_loader.h"
 #include "title_class0a.h"
+#include "appnotify.h"
 #include "title_frontier_patch.h"
 #include "title_watchdog.h"
 #include "ui_draw_probe.h"
@@ -10131,6 +10132,77 @@ int wmain(int argc, wchar_t** argv) {
             std::fflush(stderr);
         }
 
+        // PALMETTO_TITLE_APPSTATE_TRAMPOLINE=1: call the registered app-state handler on the title's own per-frame
+        // thread by trampolining the boot-media tick entry image+0x24846D0. The tick prologue is 19 bytes
+        // (8 pushes + sub rsp,0xa8), so the entry is patched with a 14-byte absolute jump + NOP padding; the
+        // trampoline saves the volatile state, calls pump_tick() (which delivers the synthetic notification once),
+        // replays the displaced prologue and jumps back to image+0x24846E3. This is the in-image alternative to the
+        // XTaskQueueDispatch hook, which the title never reaches (docs/decomp_first_ui.md section 20.17).
+        if (palmetto::title_frontier::switch_enabled(std::getenv("PALMETTO_TITLE_APPSTATE_TRAMPOLINE"))) {
+            auto* tramp_base = static_cast<std::uint8_t*>(main_module.base);
+            constexpr std::uint32_t kTickRva = 0x24846D0u;
+            constexpr std::size_t kStolen = 19;
+            static const std::uint8_t kTickPrologue[kStolen] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41,
+                                                               0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+                                                               0xEC, 0xA8, 0x00, 0x00, 0x00};
+            bool matches = main_module.size >= kTickRva + kStolen;
+            if (matches) {
+                for (std::size_t i = 0; i < kStolen; ++i)
+                    if (tramp_base[kTickRva + i] != kTickPrologue[i]) matches = false;
+            }
+            if (!matches) {
+                std::fprintf(stderr, "[rt] appnotify trampoline: image+0x%x prologue does not match; not installed\n",
+                             kTickRva);
+                std::fflush(stderr);
+            } else if (auto* tramp = static_cast<std::uint8_t*>(
+                           VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))) {
+                std::size_t n = 0;
+                auto bytes = [&](std::initializer_list<std::uint8_t> list) {
+                    for (const std::uint8_t value : list) tramp[n++] = value;
+                };
+                auto imm64 = [&](std::uint64_t value) { std::memcpy(tramp + n, &value, sizeof(value)); n += 8; };
+                bytes({0x9C});                                                    // pushfq
+                bytes({0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53});  // push rax rcx rdx r8 r9 r10 r11
+                bytes({0x48, 0x83, 0xEC, 0x28});                                  // sub rsp,0x28 (shadow)
+                bytes({0x48, 0xB8});
+                imm64(reinterpret_cast<std::uint64_t>(&rt::shims::appnotify::pump_tick));
+                bytes({0xFF, 0xD0});                                              // call rax
+                bytes({0x48, 0x83, 0xC4, 0x28});                                  // add rsp,0x28
+                bytes({0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58});  // pop r11 r10 r9 r8 rdx rcx rax
+                bytes({0x9D});                                                    // popfq
+                for (std::size_t i = 0; i < kStolen; ++i) tramp[n++] = kTickPrologue[i];
+                bytes({0x48, 0xB8});
+                imm64(reinterpret_cast<std::uint64_t>(tramp_base + kTickRva + kStolen));
+                bytes({0xFF, 0xE0});                                              // jmp rax
+                FlushInstructionCache(GetCurrentProcess(), tramp, n);
+                auto* site = tramp_base + kTickRva;
+                DWORD old = 0;
+                if (VirtualProtect(site, kStolen, PAGE_EXECUTE_READWRITE, &old)) {
+                    site[0] = 0xFF;  // jmp qword ptr [rip+0]
+                    site[1] = 0x25;
+                    site[2] = 0x00;
+                    site[3] = 0x00;
+                    site[4] = 0x00;
+                    site[5] = 0x00;
+                    std::memcpy(site + 6, &tramp, sizeof(tramp));
+                    for (std::size_t i = 14; i < kStolen; ++i) site[i] = 0x90;
+                    FlushInstructionCache(GetCurrentProcess(), site, kStolen);
+                    DWORD restored = 0;
+                    VirtualProtect(site, kStolen, old, &restored);
+                    std::fprintf(stderr,
+                                 "[rt] appnotify trampoline: image+0x%x patched (19 bytes -> trampoline %p, pump_tick %p)\n",
+                                 kTickRva, static_cast<void*>(tramp),
+                                 reinterpret_cast<void*>(&rt::shims::appnotify::pump_tick));
+                } else {
+                    std::fprintf(stderr, "[rt] appnotify trampoline: VirtualProtect at image+0x%x failed %lu\n",
+                                 kTickRva, GetLastError());
+                }
+                std::fflush(stderr);
+            } else {
+                std::fprintf(stderr, "[rt] appnotify trampoline: VirtualAlloc for the trampoline failed\n");
+                std::fflush(stderr);
+            }
+        }
         if (palmetto::title_frontier::switch_enabled(std::getenv("PALMETTO_TITLE_BOOTMEDIA_OPEN"))) {
             auto* frontier_base = static_cast<std::uint8_t*>(main_module.base);
             const std::size_t frontier_size = main_module.size;

@@ -329,6 +329,7 @@ inline constexpr Switch kSwitches[] = {
     {"PALMETTO_TITLE_APPSTATE_OPENER", Kind::exact_one, "port/shims/appnotify.cpp:184", true},
     {"PALMETTO_TITLE_APPSTATE_PUMP", Kind::exact_one, "port/shims/appnotify.cpp:86", true},
     {"PALMETTO_TITLE_APPSTATE_TICK", Kind::exact_one, "port/shims/appnotify.cpp:191", true},
+    {"PALMETTO_TITLE_APPSTATE_TRAMPOLINE", Kind::exact_one, "port/src/main.cpp:10141", true},
     {"PALMETTO_TITLE_BOOTMEDIA_OPEN", Kind::exact_one, "port/src/main.cpp:10134", true},
     {"PALMETTO_TITLE_CLASS0A_SIZE", Kind::exact_one, "port/src/main.cpp:10047", true},
     {"PALMETTO_TITLE_FRAME_REQUEST", Kind::exact_one, "port/src/main.cpp:10157", true},

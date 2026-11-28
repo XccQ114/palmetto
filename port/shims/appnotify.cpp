@@ -102,6 +102,14 @@ unsigned configured_arm_bits() {
     return value;
 }
 
+bool trampoline_switch() {
+    static const bool on = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_TRAMPOLINE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return on;
+}
+
 bool configured_gate_restore() {
     static const bool on = [] {
         const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_GATE_RESTORE");
@@ -297,7 +305,7 @@ void pump_tick() {
     if (!logged.exchange(true))
         std::fprintf(stderr, "[rt] appnotify pump: pump_tick entered (switch %u pump %u)\n",
                      switch_on() ? 1u : 0u, pump_switch() ? 1u : 0u);
-    if (!switch_on() || !pump_switch()) return;
+    if (!switch_on() || !(pump_switch() || trampoline_switch())) return;
     if (g_pump_delivered.load(std::memory_order_relaxed)) return;
     Handler callback = g_pump_callback.load(std::memory_order_relaxed);
     void* context = g_pump_context.load(std::memory_order_relaxed);

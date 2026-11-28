@@ -2276,3 +2276,23 @@ does not back placed-resource address ranges with title pages, so the same conte
 **Next implement (peer behaviour, own code):** reserve/back the console GPU address space the title places resources in,
 resolve slot-70 texture views from that memory (fill a committed texture from the title bytes), and publish the layer
 T# at the destination. That is the mechanism the peer docs describe; it is a runtime subsystem port, not another probe.
+
+### 20.31 GPU-view pairing + texture import: placed textures now read the title's CPU reservation
+
+With `PALMETTO_GPU_VIEW_PAIR=1` (the peer GPU-view reservation pairing) and `PALMETTO_TEXTURE_IMPORT=1`
+(`menus-r80-gpuview`, 150 s ALIVE):
+
+- the pair is on and placed resources whose console VA lies in the GPU view resolve to the same offset in the CPU
+  reservation (`placed texture import: ... console VA 0x2116e840000 resolves through the paired CPU reservation at
+  0x20b6e840000 (subresource 0, 8294400 B)`); the 8,294,400-byte and 2,073,600-byte 4K/1440p placed textures now
+  import from the title's paired pages instead of being left as committed stand-ins;
+- the streamed CPU view also serves command memory (`title pages imported at first use` for the two command buffers),
+  and small atlases import (`subresource 0, 64 B ... into a 2x2 image`);
+- a few placed textures are still refused above the 16 MiB import cap or by format (118/115 depth/mixed flags), and
+  some page heads are still all zero (`waiting for the texture-computer fill`),
+- the surviving loop reaches init 3 / session 3 at 66 s, but the 4K readbacks remain zero and captures stay black.
+
+So the address-space half of the peer mechanism is now wired and reading title memory; the sampled textures either
+still hold zero pages (the loader content path) or are consumed by a compose pass whose colour output is zero. The next
+measurement is a readback of one imported 4K placed texture itself (not the display target) to separate empty pages from
+the colour path.

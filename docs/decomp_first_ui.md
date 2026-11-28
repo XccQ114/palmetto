@@ -2031,32 +2031,60 @@ and an opt-in switch. No menu pixel is claimed; the pump-hook switch stays off b
 NOP padding to a `VirtualAlloc` trampoline that saves the volatile state, calls
 `rt::shims::appnotify::pump_tick()` and replays the displaced prologue before jumping back to `image+0x24846E3`.
 
-Measured (`boot-menus-r45-tramp`, 240 s ALIVE): the installer logs `image+0x24846d0 patched (19 bytes -> trampoline
-...)`; at 60 s `pump_tick` runs **on the title's media-tick thread**, the producer/dispatcher/handler chain runs there,
-the handler sets the event bit, the state-2 item sets AD=1, the callback returns, and the gate is restored
-(`0x20 -> 0x02`). The very next present attestation reads **`gate 0x10 keys 0x1/0x1; body-present-pass`** - the title's
-own tick opened AC and the body took its present pass on the title thread, the flow every earlier arm could only force.
+**Correction (round 48, evidence `menus-r48/I`):** the r45 body-pass observation is real, but the *attribution* was
+wrong. In that build `register_app_state_change` stored the pump target only under `PALMETTO_TITLE_APPSTATE_PUMP=1`, and
+r45 did not set it, so `pump_tick` returned at the null-callback check; the delivery, the `0x02 -> 0x3a` force and the
+`0x20 -> 0x02` restore in r45 are the **async shim-thread** path (section 20.15), not the title thread. The patched
+media tick *did* run after 60 s (the 60.1 s attestation reads AC=1, and the only AC setter is the opener the media tick
+calls), but the r45 pass itself came from the async delivery. The corrected round-50 run subsequently proved the
+title-thread path (section 20.20).
 
-After that one pass the present attestation falls back to `keys 0x1/0x0; body-exits-on-keys`, presentations freeze at
-994 and body entries at 1,499: the present-side frame-consumption handshake (the event/semaphore chain around
-`0x1471B9078`, the frame token bridge and the semaphores `0x718`/`0x720`) stops the loop after the first pass. All
-captures remain mean RGB 0/0/0.
-
-**Next:** the present-side completion of that first pass - what `0x1471B9078`/the frame token bridge expects, and whether
-the presenter's frame-consumption event reaches the title - rather than the producer edge, which is now verified on the
-title's own thread.
+What r45 does show, whichever thread delivered: one `body-present-pass` with `keys 0x1/0x1`, then presentations freeze
+(994) and body entries stop (1,499). All captures remain mean RGB 0/0/0.
 
 ### 20.19 Holding the gate at 0x02 does not reopen AC
 
 `PALMETTO_TITLE_APPSTATE_GATE_HOLD=1` keeps writing the boot-media gate byte `image+0x71B9048` back to `0x02` every
 2 ms for two minutes after the trampoline delivery (the ordinary pre-stage value at which the media tick's opener path
-is expected to run). Measured (`boot-menus-r48-gatehold`, 180 s ALIVE): the gate is `0x02` at the 62 s attestation with
-`AD = 1` and `eventbit = 1`, body entries still advance (3,409), but **AC never becomes 1**, no body-present-pass
-appears in the samples, presents freeze at 779 and the title's own writer later moves the gate to `0x20` again (92 s);
-body entries then freeze at 4,022. Captures stay mean RGB 0/0/0.
+is expected to run). **Correction (round 48, evidence `menus-r48/I`):** the hold block lives inside `pump_tick` after the delivery, and
+r48-gatehold never entered the pump path (same registration bug as 20.18), so `PALMETTO_TITLE_APPSTATE_GATE_HOLD` never
+armed in that arm (a 2 ms hold from 61 s would have pinned `0x02` to ~181 s; the gate instead reads `0x20` from 84.0 s
+to the last sample). What the arm does show is a genuine body pass: gate `0x20` at 84.0 s is the frame body's own
+present-pass acknowledgement (setter `0x2218719`), so AC was 1 briefly between 82 and 84 s - faster than either sampler.
+The corrected statement is therefore: **the media tick does open AC once, the body takes one pass, and the loop then
+parks on the gate-class wait**, which section 20.20 closes.
 
-So neither restoring nor holding the gate is the missing edge: with the event bit set and AD=1 the media tick still
-does not open AC (or opens and clears it within one frame), and the frame loop dies at the first present-pass/gate
-transition. The present-side/frame-consumption question (section 20.18) is the active frontier; seven parallel agents
-(present-hang, UI-draw target, gate writer, movie path, streamed content, front-end pages, present pacer) are measuring
-it in round 48.
+### 20.20 The title-thread sequence, the frame-pass class wait, and the first sustained loop after delivery
+
+A parallel round (seven agents) and the follow-up runs closed the delivery and present-pass questions:
+
+- **The phase byte has one writer path** (`menus-r48/C`): ctor `0x5BF9A40` stores 2, only setter `0x2217F50` writes it
+  (site `0x2218038`); `0x10` is written by the app-state producer `0x2218180` and `0x20` by the frame body
+  `0x22185A0` as its present-pass acknowledgement, so `0x20` is proof a pass happened, not a presenter input. The
+  media tick's AC opener reads the event byte `0x75DF0D8`, not the phase byte.
+- **The freeze is the body's own gate wait** (`menus-r48/A`): the body enters `FUN_142217DE0` with item class `0x40`
+  (tail thunk `0x2218720`) and parks on the gate semaphore `context+0x3D8` while the phase byte lacks bit `0x40`. The
+  only armer of `0x40` in the image is `FUN_1422181F0`, the selector `0x2217C70`'s change-`0` alternate path; the shim
+  always delivered an odd change, so the producer path ran (arming `0x10`) and no measured arm ever had bit `0x40`.
+- **Registrations:** the title registers `0x2217C70` with context `image+0x71B8C78`; a second component registers with
+  a null context (`0x1455F8720`) and used to overwrite the target, so `pump_tick` returned at the null-context check
+  and nothing was delivered on the relinked builds. The shim now stores only the non-null-context registration.
+- **Title-thread delivery works** (`menus-r52`): with `PALMETTO_TITLE_APPSTATE_TRAMPOLINE=1` the trampoline invokes
+  `pump_tick` on the media-tick thread, the constrained selector `0x2217C90` is delivered first (`POKE_LOG` shows
+  `0x2217C90` and `0x2217CC0`, the change-1 path: phase `0x02 -> 0x04 -> 0x08`), then the app-state change as a value
+  (`CL=1`, context in RDX); the producer `0x2218180` is reached and the event bit and AD are set. Calling the
+  alternate change 0 directly crashed (`game+0x2215C35`, null write), so it is not a usable delivery.
+- **The frame-pass hold closes the freeze** (`menus-r57/r58`): `PALMETTO_TITLE_APPSTATE_ARM_FRAME_PASS=1` keeps the
+  permit bits the body and producer wait on (`0xEA = 0x02|0x08|0x20|0x40|0x80`) set and releases the parked gate
+  waiters every 2 ms for two minutes. With `CONSTRAINED=1`, `ARM_BITS=3a` and no gate restore, the app-state call
+  **returns** (`app-state change 1 returned`), the gate settles at `0xEA`, and the loop no longer freezes: presents
+  1,018 -> 1,082 -> 2,082, body entries 1,568 -> 2,458 -> 3,348 through 122 s, UI batches 4,096 (capped; 2,118 in the
+  `>=3` bucket) - the first sustained post-delivery render loop measured.
+
+All presenter captures remain mean RGB 0/0/0 and every sampled 4K render target is uniformly zero (`menus-r48/B`),
+so the surviving loop draws black. The remaining gap is content, not the loop: the 2D batch path submits draws after
+stage 3 but the UI-specific rectangle-fill `0x3A1B860` / transform-copy `0x58C8950` sites never fire; the constant
+pass writes zeros over its covered triangle; the front-end page owners never run and the page flow is never requested
+(`menus-r48/F`); the movie request producer is reachable but the content producer and decoder are never entered
+(`menus-r48/D`); and the session-3 loading record `image+0x78ACB20` stays unwritten even after the loader re-arms 35
+times around session-3 entry (`menus-r48/E`).

@@ -81,6 +81,45 @@ std::atomic<void*> g_pump_context{nullptr};
 std::atomic<unsigned long long> g_pump_registered_at{0};
 std::atomic<bool> g_pump_delivered{false};
 
+// The app-constrained change callback (selector 0x2217C90): the sole entry to the phase routines 0x2217CC0/0x2217D50.
+// Windows passes the change value and the registration context.
+using ConstrainedHandler = void (*)(std::uint32_t change, void* context);
+std::atomic<ConstrainedHandler> g_constrained_callback{nullptr};
+std::atomic<void*> g_constrained_context{nullptr};
+std::atomic<bool> g_constrained_delivered{false};
+
+// The app-state selector's change argument is a small VALUE (BOOLEAN-like) in CL, context in RDX. A non-zero
+// value takes the producer path 0x2218180 (arms class 0x10, sets the event bit and AD); a zero value takes the
+// alternate path 0x22181F0, whose only effect is arming the frame-pass class 0x40 that the body's present pass waits on.
+using ChangeCall = void (*)(std::uintptr_t change, void* context);
+
+bool alternate_switch() {
+    static const bool on = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_ALTERNATE");
+        return value && (std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0);
+    }();
+    return on;
+}
+
+// PALMETTO_TITLE_APPSTATE_ALTERNATE=2 delivers the alternate app-state change (value 0, arms the frame-pass class
+// 0x40) BEFORE the producer change, because the producer call blocks on its enqueue and would otherwise never let the
+// alternate run.
+bool alternate_first() {
+    static const bool on = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_ALTERNATE");
+        return value && std::strcmp(value, "2") == 0;
+    }();
+    return on;
+}
+
+bool constrained_switch() {
+    static const bool on = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_CONSTRAINED");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return on;
+}
+
 bool pump_switch() {
     static const bool on = [] {
         const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_PUMP");
@@ -144,11 +183,34 @@ HRESULT __stdcall register_app_state_change(Handler callback, void* context, voi
     *registration = reinterpret_cast<void*>(static_cast<std::uintptr_t>(slot + 1));
     // PALMETTO_TITLE_APPSTATE_PUMP hands delivery to the title's own task-queue pump (xgameruntime.cpp wrapper);
     // otherwise the notification is delivered from a shim thread after the configured delay.
-    if (pump_switch()) {
+    if (pump_switch() || trampoline_switch()) {
+        // Several components register app-state handlers through this shim. Only the title's registration carries a
+        // non-null context (image+0x71B8C78, and a callback inside the title image); a loader/runtime component
+        // registers with a null context and must not overwrite the delivery target (measured: the second registration
+        // replaced the target and pump_tick returned at the null-context check, so no delivery happened at all).
+        if (!context) {
+            std::fprintf(stderr, "[rt] appnotify: registration with a null context ignored (callback %p)\n",
+                         reinterpret_cast<void*>(callback));
+            std::fflush(stderr);
+            return S_OK;
+        }
+        if (g_pump_callback.load(std::memory_order_relaxed) != nullptr) {
+            std::fprintf(stderr, "[rt] appnotify: additional app-state registration ignored (callback %p context %p)\n",
+                         reinterpret_cast<void*>(callback), context);
+            std::fflush(stderr);
+            return S_OK;
+        }
         g_pump_callback.store(callback);
         g_pump_context.store(context);
         g_pump_registered_at.store(GetTickCount64());
         g_pump_delivered.store(false);
+        std::fprintf(stderr,
+                     "[rt] appnotify: registration stored for the title-thread path (callback %p context %p tick %llu, "
+                     "delay %u ms, pump %u trampoline %u)\n",
+                     reinterpret_cast<void*>(callback), context,
+                     static_cast<unsigned long long>(g_pump_registered_at.load()), delivery_delay_ms(),
+                     pump_switch() ? 1u : 0u, trampoline_switch() ? 1u : 0u);
+        std::fflush(stderr);
         return S_OK;
     }
     // Delivered asynchronously: calling the handler synchronously from inside the registration re-entered the module
@@ -289,7 +351,8 @@ HRESULT __stdcall register_app_state_change(Handler callback, void* context, voi
                              static_cast<unsigned>(*gate_byte), arm_bits);
                 std::fflush(stderr);
             }
-            callback(change, context);
+            reinterpret_cast<ChangeCall>(callback)(1, context);
+            if (alternate_switch()) reinterpret_cast<ChangeCall>(callback)(0, context);
             std::fprintf(stderr, "[rt] appnotify: callback returned\n");
             std::fflush(stderr);
         }).detach();
@@ -309,7 +372,13 @@ void pump_tick() {
     if (g_pump_delivered.load(std::memory_order_relaxed)) return;
     Handler callback = g_pump_callback.load(std::memory_order_relaxed);
     void* context = g_pump_context.load(std::memory_order_relaxed);
-    if (!callback || !context) return;
+    if (!callback || !context) {
+        static std::atomic<bool> once{false};
+        if (!once.exchange(true))
+            std::fprintf(stderr, "[rt] appnotify pump: no registered callback yet (callback %p context %p)\n",
+                         reinterpret_cast<void*>(callback), context);
+        return;
+    }
     const unsigned long long registered = g_pump_registered_at.load(std::memory_order_relaxed);
     if (!registered || GetTickCount64() < registered + delivery_delay_ms()) return;
     if (g_pump_delivered.exchange(true)) return;
@@ -321,18 +390,88 @@ void pump_tick() {
         std::fprintf(stderr, "[rt] appnotify pump: gate/arm byte forced 0x%02x -> 0x%02x (mask 0x%02x)\n", before,
                      static_cast<unsigned>(*gate), mask);
     }
-    alignas(16) static thread_local unsigned char storage[64];
-    auto* change = reinterpret_cast<AppStateChange*>(storage + 1);
-    *change = AppStateChange{0, 1};
-    std::fprintf(stderr,
-                 "[rt] appnotify pump: synthetic app-state change delivered on the title pump thread (change %p context "
-                 "%p, CL 0x%02x)\n",
-                 static_cast<void*>(change), context,
-                 static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(change) & 0xffu));
+    // Console order: constrained change TRUE first (phase 0x02 -> 0x04 -> poll -> 0x08), then the app-state change.
+    // The app-state change is delivered twice: value 1 takes the producer path (event bit, AD, arm class 0x10) and
+    // value 0 takes the alternate path 0x22181F0, which arms the frame-pass class 0x40 the body's present pass waits
+    // on (that bit has no other armer in the image).
+    ChangeCall const call = reinterpret_cast<ChangeCall>(callback);
+    static const bool deliver_constrained = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_CONSTRAINED");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (deliver_constrained && !g_constrained_delivered.exchange(true)) {
+        ConstrainedHandler constrained = g_constrained_callback.load();
+        void* constrained_context = g_constrained_context.load();
+        if (constrained && constrained_context) {
+            std::fprintf(stderr, "[rt] appnotify pump: constrained change 1 -> selector %p context %p\n",
+                         reinterpret_cast<void*>(constrained), constrained_context);
+            std::fflush(stderr);
+            constrained(1, constrained_context);
+        }
+    }
+    // PALMETTO_TITLE_APPSTATE_ARM_FRAME_PASS=1: the media/UI present body enters FUN_142217DE0 with item class 0x40
+    // and parks on the gate semaphore context+0x3D8 until gate image+0x71B9048 has bit 0x40 (the only armer is the
+    // selector's CL==0 path, which crashed when called directly). Arm the bit and release the parked waiters before the
+    // app-state call so the producer can proceed and the body pass can complete.
+    static const bool arm_frame_pass = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_ARM_FRAME_PASS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (arm_frame_pass) {
+        // A single arm is overwritten by the producer's phase setter (it stores 0x10, clearing 0x40) before the body
+        // pass runs. A separate shim thread therefore keeps bit 0x40 set and releases the gate waiters for two minutes;
+        // the title's own title-code calls stay untouched.
+        std::thread([context] {
+            auto* ctx = static_cast<unsigned char*>(context);
+            unsigned arms = 0, releases = 0;
+            for (int i = 0; i < 60000; ++i) {
+                const unsigned before = ctx[0x3d0];
+                // 0x6A | 0x80: the permit bits the producer's enqueue classes and the body's present pass wait on
+                // (0x02/0x08/0x20/0x40), plus 0x80 as the next predicted class. The title's setter overwrites the
+                // byte, so the hold re-adds them every 2 ms while releasing the parked waiters.
+                constexpr unsigned kFramePassMask = 0xEAu;
+                if ((before & kFramePassMask) != kFramePassMask) {
+                    ctx[0x3d0] = static_cast<unsigned char>(before | kFramePassMask);
+                    ++arms;
+                }
+                std::int32_t pending = 0;
+                std::memcpy(&pending, ctx + 0x3d4, sizeof pending);
+                HANDLE gate_semaphore = nullptr;
+                std::memcpy(&gate_semaphore, ctx + 0x3d8, sizeof gate_semaphore);
+                if (gate_semaphore != nullptr && pending > 0) {
+                    ReleaseSemaphore(gate_semaphore, pending, nullptr);
+                    releases += static_cast<unsigned>(pending);
+                }
+                if (i == 0 || (i % 5000) == 0)
+                    std::fprintf(stderr,
+                                 "[rt] appnotify pump: frame-pass hold gate 0x%02x -> 0x%02x (arms %u releases %u)\n", before,
+                                 static_cast<unsigned>(ctx[0x3d0]), arms, releases);
+                std::fflush(stderr);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            std::fprintf(stderr, "[rt] appnotify pump: frame-pass hold ended (arms %u releases %u)\n", arms, releases);
+            std::fflush(stderr);
+        }).detach();
+    }
+    if (alternate_switch() && alternate_first()) {
+        std::fprintf(stderr, "[rt] appnotify pump: alternate app-state change 0 first (frame-pass class 0x40)\n");
+        std::fflush(stderr);
+        call(0, context);
+        std::fprintf(stderr, "[rt] appnotify pump: alternate change returned\n");
+        std::fflush(stderr);
+    }
+    std::fprintf(stderr, "[rt] appnotify pump: app-state change 1 on the title pump thread (context %p)\n", context);
     std::fflush(stderr);
-    callback(change, context);
-    std::fprintf(stderr, "[rt] appnotify pump: callback returned on the title pump thread\n");
+    call(1, context);
+    std::fprintf(stderr, "[rt] appnotify pump: app-state change 1 returned\n");
     std::fflush(stderr);
+    if (alternate_switch() && !alternate_first()) {
+        std::fprintf(stderr, "[rt] appnotify pump: alternate app-state change 0 (frame-pass class 0x40)\n");
+        std::fflush(stderr);
+        call(0, context);
+        std::fprintf(stderr, "[rt] appnotify pump: alternate change returned\n");
+        std::fflush(stderr);
+    }
     if (configured_gate_restore()) {
         const unsigned before = *gate;
         *gate = 0x02;
@@ -383,9 +522,13 @@ HRESULT __stdcall register_app_constrained_change(void* selector, void* context,
         }
         return E_NOTIMPL;
     }
-    // The constrained-change selector does not branch to the boot-media producer (docs/decomp_first_ui.md 11.2), so
-    // only a valid handle is answered here.
-    *registration = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+    // The selector 0x2217C90 is the sole entry to the phase routines 0x2217CC0/0x2217D50 (phases 4/1, ring states
+    // 4/5/8/9, notifications 0x26/0x27). Store it; pump_tick delivers the constrained change under
+    // PALMETTO_TITLE_APPSTATE_CONSTRAINED=1.
+    g_constrained_callback.store(reinterpret_cast<ConstrainedHandler>(selector));
+    g_constrained_context.store(context);
+    g_constrained_delivered.store(false);
+    *registration = reinterpret_cast<void*>(static_cast<std::uintptr_t>(2));
     return S_OK;
 }
 

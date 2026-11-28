@@ -507,6 +507,10 @@ void loading_tick() {
     image[0x98C13C4u] = 1;
     using LoadingUpdate = void (*)();
     reinterpret_cast<LoadingUpdate>(image + 0x2257700u)();
+    // The wrapper's second half: the loading manager's own per-frame update (state-gated, calls the manager's
+    // subscriber/stream machinery). Run it inside the same scope, after the update.
+    using LoadingManagerUpdate = void (*)();
+    reinterpret_cast<LoadingManagerUpdate>(image + 0x4FD1B20u)();
     image[0x98C13C4u] = flag_before;
     const unsigned count = updates.fetch_add(1, std::memory_order_relaxed) + 1;
     if (count <= 3 || count % 50 == 0) {

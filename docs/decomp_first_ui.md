@@ -2256,3 +2256,23 @@ But the loading word still stops at 2, `image+0x78ACB20` records no change, the 
 black. The update body executes yet the loading manager does not dispatch its subscribers; the next increment is the
 wrapper's second half `0x4FD1B20` and the subscriber list itself (the start `0x2355DD0` / walk `0x5AB58E0`), not the
 update call.
+
+### 20.30 Forcing the session state moves the record, not the content; the peer runtime is the next port
+
+- The wrapper's second half (`0x4FD1B20`, the loading manager's own per-frame update) runs stably after the update
+  (`menus-r78-manager`, 120 s ALIVE) but changes nothing: loading word 2, no record change, no page owner, captures
+  black.
+- Combining the forced session-3 completion with the loading update (`menus-r79-s13`) reaches **session 6** at 62 s,
+  gate `0xfa`, and the session-3 record changes for the first time (`image+0x78ACB20 = 0x1`), with a real
+  `body-present-pass` (`keys 0x1/0x1`) at 62.1 s - but presentations then freeze at 524 and body entries at 3,080, and
+  page owners stay 0 with every capture black.
+
+Conclusion: the title's loading content cannot be manufactured by moving its state words. The peers' runtime makes the
+content appear because it implements the console address space and the view/descriptor resolution over it (their slot-70
+`AddressShaderViews`: a resource desc + GPU address, resolved to a registered texture refreshed from memory, else a
+texture made from the desc over readable memory, else a null view). Our tree refuses texture-shaped slot-70 records and
+does not back placed-resource address ranges with title pages, so the same content is unreachable here.
+
+**Next implement (peer behaviour, own code):** reserve/back the console GPU address space the title places resources in,
+resolve slot-70 texture views from that memory (fill a committed texture from the title bytes), and publish the layer
+T# at the destination. That is the mechanism the peer docs describe; it is a runtime subsystem port, not another probe.

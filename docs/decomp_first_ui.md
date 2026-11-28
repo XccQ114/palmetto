@@ -2004,3 +2004,22 @@ tick/pump thread (which is why the shim-thread tick faults), and the present pas
 side. The next engineering step is to schedule the callback/tick on the title's own thread - through its task queue, a
 per-frame hook, or by making the title's pump call our registered handler - rather than calling title code from a shim
 worker thread. No menu pixel is claimed.
+
+### 20.17 A title-pump delivery hook: the XTaskQueueDispatch wrappers are not reached
+
+`PALMETTO_TITLE_APPSTATE_PUMP=1` hands delivery to the title's own thread through `XTaskQueueDispatch`: the shim's
+`xgameruntime.cpp` now wraps slot 16 of the threading vtable and the `xgameruntime.dll` export
+(`xgameruntime_dispatch_with_appnotify`), calling `rt::shims::appnotify::pump_tick()` before the vendor dispatch. The
+pump delivers the synthetic change after `PALMETTO_TITLE_APPSTATE_DELAY_MS`, forcing `PALMETTO_TITLE_APPSTATE_ARM_BITS`
+and restoring the gate (`PALMETTO_TITLE_APPSTATE_GATE_RESTORE`) before the title's own media tick continues.
+
+Measured: **neither wrapper was entered in a 240 s arm or a 90 s arm** (one-shot entry lines absent), so the title's
+task-queue pump in this build does not call the shim's `XTaskQueueDispatch` through the slot-16 vtable or the export
+table - the measured call chain in the docs' H1 either uses a different binding or never reaches the import. (The 90 s
+arm also device-lost at 68 s and stopped; unrelated to the hook, recorded for the ledger.)
+
+**Next:** hook an in-image per-frame entry instead - patch a known title frame-loop/media-tick entry with a small
+executable trampoline that calls the registered app-state handler once on that thread, then executes the original
+prologue. The title-side entries to use are the media tick `0x24846D0` (its call sites) or the frame loop
+`0x1D109C9`/`0x661E0`; the trampoline must be installed from `main.cpp` after the image map, with full byte validation
+and an opt-in switch. No menu pixel is claimed; the pump-hook switch stays off by default.

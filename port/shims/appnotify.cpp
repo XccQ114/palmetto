@@ -75,6 +75,41 @@ struct Registration {
 
 Registration registrations[4];
 
+// PALMETTO_TITLE_APPSTATE_PUMP: the delivery target of the task-queue pump hook in xgameruntime.cpp.
+std::atomic<Handler> g_pump_callback{nullptr};
+std::atomic<void*> g_pump_context{nullptr};
+std::atomic<unsigned long long> g_pump_registered_at{0};
+std::atomic<bool> g_pump_delivered{false};
+
+bool pump_switch() {
+    static const bool on = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_PUMP");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return on;
+}
+
+unsigned configured_arm_bits() {
+    static const unsigned value = [] {
+        const char* text = std::getenv("PALMETTO_TITLE_APPSTATE_ARM_BITS");
+        if (text && *text) {
+            const unsigned long parsed = std::strtoul(text, nullptr, 16);
+            if (parsed) return static_cast<unsigned>(parsed & 0xffu);
+        }
+        const char* flag = std::getenv("PALMETTO_TITLE_APPSTATE_ARM");
+        return (flag && std::strcmp(flag, "1") == 0) ? 0x38u : 0u;
+    }();
+    return value;
+}
+
+bool configured_gate_restore() {
+    static const bool on = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_GATE_RESTORE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return on;
+}
+
 std::size_t store(Handler callback, void* context) {
     for (std::size_t i = 0; i < 4; ++i) {
         if (!registrations[i].callback) {
@@ -99,6 +134,15 @@ HRESULT __stdcall register_app_state_change(Handler callback, void* context, voi
     }
     const std::size_t slot = store(callback, context);
     *registration = reinterpret_cast<void*>(static_cast<std::uintptr_t>(slot + 1));
+    // PALMETTO_TITLE_APPSTATE_PUMP hands delivery to the title's own task-queue pump (xgameruntime.cpp wrapper);
+    // otherwise the notification is delivered from a shim thread after the configured delay.
+    if (pump_switch()) {
+        g_pump_callback.store(callback);
+        g_pump_context.store(context);
+        g_pump_registered_at.store(GetTickCount64());
+        g_pump_delivered.store(false);
+        return S_OK;
+    }
     // Delivered asynchronously: calling the handler synchronously from inside the registration re-entered the module
     // during construction and the title never reached the renderer (a 240 s arm with 0 D3D12 calls). The real OS
     // delivers the initial notification after registration returns; 500 ms gives the module time to finish.
@@ -243,6 +287,50 @@ HRESULT __stdcall register_app_state_change(Handler callback, void* context, voi
         }).detach();
     }
     return S_OK;
+}
+
+// The pump hook's entry point: runs on the title's own task-queue-dispatch thread after the configured delay. Title
+// code (producer 0x2218180 -> dispatcher -> handler -> media tick) is called here, on the title's thread; the shim
+// worker path faults when it calls title code (media tick 0x24846F6 reads thread-local/pump state).
+void pump_tick() {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true))
+        std::fprintf(stderr, "[rt] appnotify pump: pump_tick entered (switch %u pump %u)\n",
+                     switch_on() ? 1u : 0u, pump_switch() ? 1u : 0u);
+    if (!switch_on() || !pump_switch()) return;
+    if (g_pump_delivered.load(std::memory_order_relaxed)) return;
+    Handler callback = g_pump_callback.load(std::memory_order_relaxed);
+    void* context = g_pump_context.load(std::memory_order_relaxed);
+    if (!callback || !context) return;
+    const unsigned long long registered = g_pump_registered_at.load(std::memory_order_relaxed);
+    if (!registered || GetTickCount64() < registered + delivery_delay_ms()) return;
+    if (g_pump_delivered.exchange(true)) return;
+    auto* gate = static_cast<unsigned char*>(context) + 0x3d0;
+    const unsigned mask = configured_arm_bits();
+    if (mask) {
+        const unsigned before = *gate;
+        *gate = static_cast<unsigned char>(before | mask);
+        std::fprintf(stderr, "[rt] appnotify pump: gate/arm byte forced 0x%02x -> 0x%02x (mask 0x%02x)\n", before,
+                     static_cast<unsigned>(*gate), mask);
+    }
+    alignas(16) static thread_local unsigned char storage[64];
+    auto* change = reinterpret_cast<AppStateChange*>(storage + 1);
+    *change = AppStateChange{0, 1};
+    std::fprintf(stderr,
+                 "[rt] appnotify pump: synthetic app-state change delivered on the title pump thread (change %p context "
+                 "%p, CL 0x%02x)\n",
+                 static_cast<void*>(change), context,
+                 static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(change) & 0xffu));
+    std::fflush(stderr);
+    callback(change, context);
+    std::fprintf(stderr, "[rt] appnotify pump: callback returned on the title pump thread\n");
+    std::fflush(stderr);
+    if (configured_gate_restore()) {
+        const unsigned before = *gate;
+        *gate = 0x02;
+        std::fprintf(stderr, "[rt] appnotify pump: gate restored 0x%02x -> 0x02\n", before);
+        std::fflush(stderr);
+    }
 }
 
 HRESULT __stdcall unregister_app_state_change(void* registration) {

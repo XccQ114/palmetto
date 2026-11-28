@@ -39,6 +39,7 @@
 #include <XAsyncProvider.h>
 #include <XTaskQueue.h>
 
+#include "appnotify.h"
 #include "file_system.h"
 #include "persistent_store.h"
 #include "platform_trace.h"
@@ -327,6 +328,17 @@ HRESULT STDMETHODCALLTYPE thread_set_time_sensitive(void*, bool value) {
 void STDMETHODCALLTYPE thread_assert_not_time_sensitive(void*) {}
 bool STDMETHODCALLTYPE thread_is_time_sensitive(void*) { return t_time_sensitive; }
 
+// PALMETTO_TITLE_APPSTATE_PUMP: the title's own task-queue pump calls this before the vendor dispatch, so the
+// synthesized app-state notification runs on the title's thread (title code called from a shim worker faults - see
+// docs/decomp_first_ui.md sections 20.14-20.16).
+bool dispatch_with_appnotify(XTaskQueueHandle queue, XTaskQueuePort port, uint32_t timeout_in_ms) noexcept {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true))
+        std::fprintf(stderr, "[rt] appnotify pump: dispatch vtable hook entered\n");
+    rt::shims::appnotify::pump_tick();
+    return ::XTaskQueueDispatch(queue, port, timeout_in_ms);
+}
+
 #define ST(slot, fn) reinterpret_cast<const void*>(&SlotMethod<slot, &fn>::call)
 #define SM(slot, fn) reinterpret_cast<const void*>(&SelfMethod<slot, &fn>::call)
 const void* const kThreadingVtable[] = {
@@ -345,7 +357,7 @@ const void* const kThreadingVtable[] = {
     ST(13, XTaskQueueCreateComposite),         // 13
     ST(14, XTaskQueueGetPort),                 // 14
     ST(15, XTaskQueueDuplicateHandle),         // 15
-    ST(16, XTaskQueueDispatch),                // 16
+    ST(16, dispatch_with_appnotify),           // 16 (XTaskQueueDispatch + the app-state pump hook)
     ST(17, XTaskQueueCloseHandle),             // 17
     ST(18, XTaskQueueSubmitCallback),          // 18
     ST(19, XTaskQueueSubmitDelayedCallback),   // 19
@@ -2260,6 +2272,20 @@ int xgameruntime_set_network_hint(int level, int cost) {
 
 }  // namespace rt::shims
 
+namespace rt::shims {
+
+// Export-path twin of the vtable hook above (the title imports XTaskQueueDispatch through the library_loader thunks, so
+// overriding only the interface slot is not enough). Must live outside the anonymous namespace to be addressable here.
+bool xgameruntime_dispatch_with_appnotify(XTaskQueueHandle queue, XTaskQueuePort port, uint32_t timeout_in_ms) noexcept {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true))
+        std::fprintf(stderr, "[rt] appnotify pump: dispatch export hook entered\n");
+    rt::shims::appnotify::pump_tick();
+    return ::XTaskQueueDispatch(queue, port, timeout_in_ms);
+}
+
+}  // namespace rt::shims
+
 SHIM_TABLE(xgameruntime,
     // what xgameruntime.lib's thunks GetProcAddress (library_loader.cpp serves the LoadLibrary before it)
     XGR(InitializeApiImpl),
@@ -2291,7 +2317,7 @@ SHIM_TABLE(xgameruntime,
     XGR(XTaskQueueDuplicateHandle),
     XGR(XTaskQueueCloseHandle),
     XGR(XTaskQueueTerminate),
-    XGR(XTaskQueueDispatch),
+    {"xgameruntime.dll", "XTaskQueueDispatch", reinterpret_cast<void*>(&rt::shims::xgameruntime_dispatch_with_appnotify)},
     XGR(XTaskQueueSubmitCallback),
     XGR(XTaskQueueSubmitDelayedCallback),
     XGR(XTaskQueueRegisterWaiter),

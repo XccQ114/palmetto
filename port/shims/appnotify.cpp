@@ -384,8 +384,17 @@ void loading_tick() {
     using LoadingUpdate = void (*)();
     reinterpret_cast<LoadingUpdate>(image + 0x2257700u)();
     const unsigned count = updates.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count <= 3 || count % 50 == 0)
-        std::fprintf(stderr, "[rt] appnotify pump: loading update %u (title thread)\n", count);
+    if (count <= 3 || count % 50 == 0) {
+        // The update's own gate: DAT_147453ed4/ed5 (RVAs 0x7453ED4/0x7453ED5) decide whether 0x2257700 does any work;
+        // the loading tick at 0x7453ED0 is the value the loading state machine advances. These are the fields the next
+        // step has to satisfy, so print them with each bounded sample.
+        const unsigned gate = image[0x7453ED4u];
+        const unsigned walk_gate = image[0x7453ED5u];
+        std::uint32_t loading_tick = 0;
+        std::memcpy(&loading_tick, image + 0x7453ED0u, sizeof(loading_tick));
+        std::fprintf(stderr, "[rt] appnotify pump: loading update %u (title thread) gate 0x%02x walk 0x%02x tick %u\n",
+                     count, gate, walk_gate, loading_tick);
+    }
     std::fflush(stderr);
 }
 

@@ -2183,3 +2183,17 @@ So the streaming start `0x2355DD0` is gated on more than the update being called
 the walk `0x5AB58E0` reads a subscriber-list field and dispatches only the subscribers whose state the loading pipeline
 set, and the loading record's own reset/start path needs the object pointers the walk owns. The next probe is the walk
 and its gating field (call `0x5AB58E0` with the loading manager object, or watch its list head), not more update calls.
+
+### 20.25 The loading update's own gates, measured from the title thread
+
+The per-tick drive now prints the update's gate bytes `image+0x7453ED4`/`0x7453ED5` and the loading tick
+`image+0x7453ED0`. Measured (`menus-r69-gates`, 120 s ALIVE):
+
+`gate 0x00 walk 0x00 tick 1` for the first ~250 calls, then `gate 0x01 walk 0x01 tick 2` for the rest of the boot -
+the title itself sets the update gate late, but the loading tick still advances only twice across 450+ calls. Calling
+`0x2257700` from the media-tick thread therefore does not run the update body: the function's TLS branch
+(`func_0x0001455db994` and the pump-state byte at TLS+8) is the per-thread condition our call does not satisfy, which
+also explains why the subscriber start and the session-3 record never move (section 20.24).
+
+Next: call the update body's loading tick (`0x22347d0`) or the walk on the thread that owns the loading pump state, or
+set that TLS/pump-state byte before the call; the gate bytes themselves are not the blocker once the title sets them.

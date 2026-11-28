@@ -381,6 +381,73 @@ void loading_tick() {
     if (now_ms - last_update_ms.load(std::memory_order_relaxed) < 100) return;
     last_update_ms.store(now_ms, std::memory_order_relaxed);
     auto* image = static_cast<unsigned char*>(context) - 0x71B8C78u;
+    // The update's first branch checks a per-thread TLS byte (title TLS block +8); the title thread's block exists but
+    // the byte is zero in our measured calls, so set it before the call and report the block once. The title TLS index
+    // lives in the PE TLS directory's AddressOfIndex; the image is fixed-base (0x140000000).
+    static std::atomic<bool> tls_logged{false};
+    {
+        const std::uint32_t pe = *reinterpret_cast<const std::uint32_t*>(image + 0x3c);
+        const std::uint8_t* nt = image + pe;
+        const std::uint16_t magic = *reinterpret_cast<const std::uint16_t*>(nt + 24);
+        const std::uint8_t* opt = nt + 24;
+        const std::uint32_t tls_dir_rva = *reinterpret_cast<const std::uint32_t*>(opt + (magic == 0x20b ? 112u : 96u) + 9u * 8u);
+        const std::uint64_t image_base_va = *reinterpret_cast<const std::uint64_t*>(opt + 24);
+        if (tls_dir_rva) {
+            const auto* tls_dir = reinterpret_cast<const std::uint64_t*>(image + tls_dir_rva);
+            const std::uint64_t index_va = tls_dir[2];  // AddressOfIndex (IMAGE_TLS_DIRECTORY64 field 2)
+            static std::atomic<bool> tls_diag{false};
+            const bool diag = !tls_diag.exchange(true);
+            if (index_va >= image_base_va) {
+                const auto* index_ptr = reinterpret_cast<const std::uint32_t*>(image + (index_va - image_base_va));
+                const std::uint32_t index = *index_ptr;
+                auto** tls_array = *reinterpret_cast<void***>(__readgsqword(0x58));
+                if (diag)
+                    std::fprintf(stderr,
+                                 "[rt] appnotify pump: TLS resolve image %p base 0x%llx tls_rva 0x%x index_va 0x%llx "
+                                 "index %u array %p block %p\n",
+                                 static_cast<void*>(image), static_cast<unsigned long long>(image_base_va), tls_dir_rva,
+                                 static_cast<unsigned long long>(index_va), index,
+                                 static_cast<void*>(tls_array),
+                                 static_cast<void*>(tls_array ? tls_array[index] : nullptr));
+                if (diag) std::fflush(stderr);
+                if (tls_array && !tls_array[index]) {
+                    // The title's TLS block for this thread was never allocated (the pump/TLS init only ran on its own
+                    // threads). Allocate it from the image's TLS template so the update's per-thread state has a home;
+                    // the raw-data copy is the registered initialisation image, zero-filled to the declared size.
+                    const std::uint64_t start_va = tls_dir[0];
+                    const std::uint64_t end_va = tls_dir[1];
+                    const std::uint32_t zero_fill = *reinterpret_cast<const std::uint32_t*>(
+                        reinterpret_cast<const std::uint8_t*>(tls_dir) + 32);
+                    const std::uint64_t raw_size = end_va > start_va ? end_va - start_va : 0;
+                    const std::uint64_t block_size = raw_size + zero_fill;
+                    if (block_size && block_size <= (1u << 20)) {
+                        auto* fresh = static_cast<std::uint8_t*>(
+                            VirtualAlloc(nullptr, block_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                        if (fresh) {
+                            if (raw_size && start_va >= image_base_va)
+                                std::memcpy(fresh, image + (start_va - image_base_va), raw_size);
+                            tls_array[index] = fresh;
+                            std::fprintf(stderr,
+                                         "[rt] appnotify pump: TLS block allocated for thread at %p (index %u, %llu "
+                                         "raw + %u zero)\n",
+                                         static_cast<void*>(fresh), index,
+                                         static_cast<unsigned long long>(raw_size), zero_fill);
+                            std::fflush(stderr);
+                        }
+                    }
+                }
+                if (tls_array && tls_array[index]) {
+                    auto* block = static_cast<unsigned char*>(tls_array[index]);
+                    const unsigned before = block[8];
+                    block[8] = 1;
+                    if (!tls_logged.exchange(true))
+                        std::fprintf(stderr,
+                                     "[rt] appnotify pump: loading update TLS block %p index %u byte8 %u -> 1\n",
+                                     static_cast<void*>(block), index, before);
+                }
+            }
+        }
+    }
     using LoadingUpdate = void (*)();
     reinterpret_cast<LoadingUpdate>(image + 0x2257700u)();
     const unsigned count = updates.fetch_add(1, std::memory_order_relaxed) + 1;

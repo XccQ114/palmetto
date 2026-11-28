@@ -2197,3 +2197,20 @@ also explains why the subscriber start and the session-3 record never move (sect
 
 Next: call the update body's loading tick (`0x22347d0`) or the walk on the thread that owns the loading pump state, or
 set that TLS/pump-state byte before the call; the gate bytes themselves are not the blocker once the title sets them.
+
+### 20.26 The loading update's TLS block: allocated, body executes, wrong thread context
+
+The update's first branch reads a per-thread TLS byte. Measured (`menus-r72`): the title's TLS index is 6
+(`AddressOfIndex` at image VA `0x146E08B2C`, raw template 5,248 bytes, zero-fill 0) and the media-tick thread's
+`TlsArray[6]` is **null** - the title's TLS block for that thread was never allocated (its own threads get one from its
+TLS init path, which our media-tick thread never ran).
+
+Allocating the block from the image's TLS template and setting byte 8 (`menus-r73`): the update body now executes -
+`loading update 1..100` runs with the gate going `0x00 -> 0x01` and the loading word advancing - but the boot crashes at
+`game+0x43ADFB0` (read 0x40) at 68.8 s, because title code now runs on a thread whose TLS callbacks/CRT state were
+never initialised. The update cannot be driven from an arbitrary title thread with a bare template block; either the
+title's TLS callbacks must run for this thread first, or the update must run on the thread that owns its pump state.
+
+This is the concrete reason the content chain (subscriber start, session-3 record, page/movie data) stays shut: the
+loading update is per-thread TLS state, not a stateless tick. The next increment is the TLS callback list (the image's
+`AddressOfCallbacks`) for this thread, then one arm to see whether the update body completes and the loader re-arms.

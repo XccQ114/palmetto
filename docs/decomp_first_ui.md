@@ -2090,3 +2090,33 @@ pass writes zeros over its covered triangle; the front-end page owners never run
 (`menus-r48/F`); the movie request producer is reachable but the content producer and decoder are never entered
 (`menus-r48/D`); and the session-3 loading record `image+0x78ACB20` stays unwritten even after the loader re-arms 35
 times around session-3 entry (`menus-r48/E`).
+
+### 20.21 The surviving loop: normal geometry, black colour data, and the content gates
+
+With the survival base (section 20.20) the loop keeps presenting past 122 s, and the round-49 measurements separate
+command correctness from content:
+
+- **Every 4K target is still zero** (`menus-r48/B`): 16 full-target PPMs over three arms and two binaries are
+  byte-identical all-zero rasters (non-black 0/8,294,400, alpha 0/8,294,400). A frame dump at draw 2000 shows the target
+  the readback copied is exactly the dump's rt0, the topology is a 3-vertex triangle list, the viewport and scissor are
+  the full 3840x2160, and the vertex buffer binding (stride 24, 4080 bytes) is normal - so "no geometry" and "wrong
+  target" are both excluded at command level.
+- **The vertices themselves are normal** (`menus-r59`): the surviving loop's vertex path at a post-stage-3 draw reads
+  v0 (-1, 1, 0), v1 (-1, -1, 0), v2 (1, -1, 0) - a screen-space half-screen triangle - with the table's V# records and
+  the pipeline (`lib_vs_00821` / `lib_ps_00820`) resolved. The geometry covers half the target, exactly as the earlier
+  solid-PS control showed; the title pixel shader therefore writes zeros over that coverage, i.e. the colour/content
+  side, not the loop, is the remaining gap.
+- **The movie draw is never scheduled** (`menus-r48/D`): the player reaches state `0x9` with a non-null handle before
+  the 60 s delivery, but buffers stay 0, slot `+0x5fb` (frame-buffer-configure gate) is 0, and all six draw-probe sites
+  plus decode `0x2EF0E0` and registration `0x442F760` are 0 hits for the whole 180 s - the first movie frame is blocked
+  above the layer on the missing frame-buffer record, not skipped inside the draw.
+- **The presenter/pacer is exonerated** (`menus-r48/G`): DRIVEN and DRIVEN+PER_ORIGIN keep presenting on the survival
+  base (+2,742 and +3,065 presents after 62 s, flip waits answered at 127-134 s, cadence 37-40 ms); the `0x406D1388`
+  record appears in every PRESENT_DRIVEN arm (NVIDIA driver SetThreadName) and is not a crash. UNCAP crashed once at
+  21.5 s (single sample, not pinned).
+- **Front-end pages still never run** (`menus-r48/F`): page owners 0 hits, RBF0 magic hits all before ~60 s, and the
+  page flow is never requested.
+
+The remaining frontier is therefore the content chain behind the session-3 loading record `image+0x78ACB20`: page and
+movie data are produced only after the stream job completes that record, and the streamed-loader re-arms measured in
+section 20.12 never write it.

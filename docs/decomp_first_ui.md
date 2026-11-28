@@ -2214,3 +2214,17 @@ title's TLS callbacks must run for this thread first, or the update must run on 
 This is the concrete reason the content chain (subscriber start, session-3 record, page/movie data) stays shut: the
 loading update is per-thread TLS state, not a stateless tick. The next increment is the TLS callback list (the image's
 `AddressOfCallbacks`) for this thread, then one arm to see whether the update body completes and the loader re-arms.
+
+### 20.27 TLS callbacks for the pump thread: the update runs without crashing, the loader still does not move
+
+`menus-r74`: the media-tick thread's title TLS block is allocated from the template, then the image's two TLS callbacks
+(`0x455DD4F4`, `0x455E2EBC`) are called with `DLL_THREAD_ATTACH` before the loading update. The boot is now stable with
+the update driven (150 s ALIVE, 0 exceptions; the r73 crash at `game+0x43ADFB0` is gone) and the calls continue
+(`loading update 1..400+`, gate `0x00 -> 0x01`), but the loading word stays 2 and nothing downstream moves: no record
+change, page owners 0 hits, captures mean RGB 0/0/0, loop presents 3,746 by 122 s.
+
+The loader's own log adds the missing distinction: it rewrites the image's index-0 TLS reads to its own `TlsSlots[2]`
+emulation while the image's module TLS index is 6. Setting the raw block's byte 8 lets the update *execute* but the
+update's real per-thread state lives in the loader's TLS emulation, not in that block. The next increment is to write
+through the loader's TLS emulation for index 6 (or run the update from a title thread whose embedded TLS was installed
+by the title itself), then re-check the loading word and the session-3 record.

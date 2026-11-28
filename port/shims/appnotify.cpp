@@ -437,6 +437,26 @@ void loading_tick() {
                     }
                 }
                 if (tls_array && tls_array[index]) {
+                    // The title's TLS callbacks are the thread-attach half of its runtime init; a bare template block is
+                    // not enough (the measured crash at game+0x43ADFB0 comes from running title code on a thread whose
+                    // callbacks never ran). Call them once for this thread before the update body.
+                    static std::atomic<bool> tls_callbacks_called{false};
+                    if (!tls_callbacks_called.exchange(true)) {
+                        const std::uint64_t callbacks_va = tls_dir[3];
+                        if (callbacks_va >= image_base_va) {
+                            const auto* callbacks =
+                                reinterpret_cast<const std::uint64_t*>(image + (callbacks_va - image_base_va));
+                            for (int i = 0; i < 16 && callbacks[i]; ++i) {
+                                using TlsCallback = void (*)(void*, std::uint32_t, void*);
+                                auto* callback = reinterpret_cast<TlsCallback>(static_cast<std::uintptr_t>(callbacks[i]));
+                                std::fprintf(stderr,
+                                             "[rt] appnotify pump: title TLS callback %d at %p for thread (attach)\n", i,
+                                             reinterpret_cast<void*>(callback));
+                                std::fflush(stderr);
+                                callback(reinterpret_cast<void*>(image), 2 /* DLL_THREAD_ATTACH */, nullptr);
+                            }
+                        }
+                    }
                     auto* block = static_cast<unsigned char*>(tls_array[index]);
                     const unsigned before = block[8];
                     block[8] = 1;

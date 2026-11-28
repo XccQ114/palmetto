@@ -2073,10 +2073,12 @@ A parallel round (seven agents) and the follow-up runs closed the delivery and p
   `pump_tick` on the media-tick thread, the constrained selector `0x2217C90` is delivered first (`POKE_LOG` shows
   `0x2217C90` and `0x2217CC0`, the change-1 path: phase `0x02 -> 0x04 -> 0x08`), then the app-state change as a value
   (`CL=1`, context in RDX); the producer `0x2218180` is reached and the event bit and AD are set. Calling the
-  alternate change 0 directly crashed (`game+0x2215C35`, null write), so it is not a usable delivery.
+  alternate change 0 directly (`PALMETTO_TITLE_APPSTATE_ALTERNATE=1|2`) crashed (`game+0x2215C35`, null write), so
+  it is not a usable delivery.
 - **The frame-pass hold closes the freeze** (`menus-r57/r58`): `PALMETTO_TITLE_APPSTATE_ARM_FRAME_PASS=1` keeps the
   permit bits the body and producer wait on (`0xEA = 0x02|0x08|0x20|0x40|0x80`) set and releases the parked gate
-  waiters every 2 ms for two minutes. With `CONSTRAINED=1`, `ARM_BITS=3a` and no gate restore, the app-state call
+  waiters every 2 ms for two minutes. With `PALMETTO_TITLE_APPSTATE_CONSTRAINED=1`,
+  `PALMETTO_TITLE_APPSTATE_ARM_BITS=3a` and no gate restore, the app-state call
   **returns** (`app-state change 1 returned`), the gate settles at `0xEA`, and the loop no longer freezes: presents
   1,018 -> 1,082 -> 2,082, body entries 1,568 -> 2,458 -> 3,348 through 122 s, UI batches 4,096 (capped; 2,118 in the
   `>=3` bucket) - the first sustained post-delivery render loop measured.

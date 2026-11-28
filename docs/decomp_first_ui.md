@@ -2120,3 +2120,33 @@ command correctness from content:
 The remaining frontier is therefore the content chain behind the session-3 loading record `image+0x78ACB20`: page and
 movie data are produced only after the stream job completes that record, and the streamed-loader re-arms measured in
 section 20.12 never write it.
+
+### 20.22 The late surviving frame is a 3D mesh frame, and the content producers are now named
+
+Round-50 agents closed the remaining content questions:
+
+- **The batch counters are the generic draw path** (`menus-r48/K`): `0x517A290`/`0x2AACF0` reserve and commit 24-byte
+  vertex records (position/colour/UV) for the engine's own draws; the 24-byte layout is proven from the writers and the
+  vertex dump. The UI-specific rectangle-fill `0x3A1B860` and transform-copy `0x58C8950` sites require a submitted 2D
+  layer or sprite list; their caller sets are movie/layer-only, so they are structurally 0 while no layer exists.
+- **The late window is a 12-draw mesh frame** (`menus-r48/K` arm K2, draw 4000): a compute dispatch (5,5,33), the
+  3-vertex compose triangle, ten indexed triangle-strip 3D mesh draws (`lib_vs_00251`/`lib_ps_00250`, 72,008-vertex VB
+  stride 16, u16 index buffer), then the display triangle. No screen-space UI quad or layer transform appears, and the
+  4K target remains uniformly zero.
+- **The session-3 record producer is identified** (`menus-r48/J`): two store sites only - `0x5862370` writes the
+  completion tick (gated by the caller index matching the record's own index 4, then notifies the subscriber lists with
+  event 6) and reset `0x22310D0` zeroes it; reader `0x41E8C0` is the poll predicate's own copy. In a 150 s session-3
+  boot the record never changes (0 watch hits; the slot-4 DR0 completion watch 0; the reset never ran) because the
+  loading update stops at 58 s and the subscriber start `0x2355DD0` - the only entry that resets the record and submits
+  the stream job - is never dispatched.
+- **The slot-70 texture-view port is designed** (`menus-r48/M`): the peer mechanism resolves a texture-shaped slot-70
+  publication to the console GPU address in its 64-byte view record and, when no resource exists there, creates a
+  stand-in texture filled from the title's bytes at that address (the measured 60 records carry small payloads: 1x1
+  RGBA8 arrays, a 256x128 R8 atlas, 128x1 A8 strips). The design names the record field (`+0x28`, whose non-zero dword
+  count equals the payload), the reuse of the placed-import fill path, the publish path, the bounds, and the
+  `PALMETTO_SLOT70_TEXVIEW=1` switch; the patch sketch is under the evidence directory.
+
+A control arm (section 20.21's survival base plus `PALMETTO_FRAME_DUMP_CONTROL=1`) recorded a real
+`body-present-pass` (`keys 0x1/0x1`) at 88.1 s with the loop continuing to 1,323 presents at 122 s, so a full present
+pass no longer kills the loop - the display stays black because the compose pass's own colour path consumes zero
+constants/empty sampled content.

@@ -339,6 +339,24 @@ void pump_tick() {
         std::fprintf(stderr, "[rt] appnotify pump: gate restored 0x%02x -> 0x02\n", before);
         std::fflush(stderr);
     }
+    // PALMETTO_TITLE_APPSTATE_GATE_HOLD=1: keep the gate at its normal 0x02 for two minutes after the dispatch. The
+    // title's own frame handler moves it to 0x10/0x20, where the media tick stops calling the AC opener; holding 0x02
+    // keeps the normal pre-stage path alive so the tick can open AC each frame.
+    static const bool hold_gate = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_GATE_HOLD");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (hold_gate) {
+        std::thread([context] {
+            auto* held_gate = static_cast<unsigned char*>(context) + 0x3d0;
+            for (int i = 0; i < 60000; ++i) {
+                if (*held_gate != 0x02) *held_gate = 0x02;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            std::fprintf(stderr, "[rt] appnotify pump: gate hold ended\n");
+            std::fflush(stderr);
+        }).detach();
+    }
 }
 
 HRESULT __stdcall unregister_app_state_change(void* registration) {

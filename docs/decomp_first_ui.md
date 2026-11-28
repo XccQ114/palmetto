@@ -2045,3 +2045,18 @@ captures remain mean RGB 0/0/0.
 **Next:** the present-side completion of that first pass - what `0x1471B9078`/the frame token bridge expects, and whether
 the presenter's frame-consumption event reaches the title - rather than the producer edge, which is now verified on the
 title's own thread.
+
+### 20.19 Holding the gate at 0x02 does not reopen AC
+
+`PALMETTO_TITLE_APPSTATE_GATE_HOLD=1` keeps writing the boot-media gate byte `image+0x71B9048` back to `0x02` every
+2 ms for two minutes after the trampoline delivery (the ordinary pre-stage value at which the media tick's opener path
+is expected to run). Measured (`boot-menus-r48-gatehold`, 180 s ALIVE): the gate is `0x02` at the 62 s attestation with
+`AD = 1` and `eventbit = 1`, body entries still advance (3,409), but **AC never becomes 1**, no body-present-pass
+appears in the samples, presents freeze at 779 and the title's own writer later moves the gate to `0x20` again (92 s);
+body entries then freeze at 4,022. Captures stay mean RGB 0/0/0.
+
+So neither restoring nor holding the gate is the missing edge: with the event bit set and AD=1 the media tick still
+does not open AC (or opens and clears it within one frame), and the frame loop dies at the first present-pass/gate
+transition. The present-side/frame-consumption question (section 20.18) is the active frontier; seven parallel agents
+(present-hang, UI-draw target, gate writer, movie path, streamed content, front-end pages, present pacer) are measuring
+it in round 48.

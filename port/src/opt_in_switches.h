@@ -325,6 +325,7 @@ inline constexpr Switch kSwitches[] = {
     {"PALMETTO_TITLE_APPSTATE_ARM_BITS", Kind::value_string, "port/shims/appnotify.cpp:158", true},
     {"PALMETTO_TITLE_APPSTATE_CALLBACK", Kind::exact_one, "port/shims/appnotify.cpp:43", true},
     {"PALMETTO_TITLE_APPSTATE_DELAY_MS", Kind::value_int, "port/shims/appnotify.cpp:53", true},
+    {"PALMETTO_TITLE_APPSTATE_GATE_HOLD", Kind::exact_one, "port/shims/appnotify.cpp:346", true},
     {"PALMETTO_TITLE_APPSTATE_GATE_RESTORE", Kind::exact_one, "port/shims/appnotify.cpp:141", true},
     {"PALMETTO_TITLE_APPSTATE_OPENER", Kind::exact_one, "port/shims/appnotify.cpp:184", true},
     {"PALMETTO_TITLE_APPSTATE_PUMP", Kind::exact_one, "port/shims/appnotify.cpp:86", true},

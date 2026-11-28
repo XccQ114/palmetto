@@ -2243,3 +2243,16 @@ So the block choice and the initialiser flag are now right; the remaining fault 
 state (content/heap pointers) that only the title's own loading thread holds. Simulating the update from the media-tick
 thread cannot substitute for that thread. Next: hook the update's natural call site (or the loading thread's tick) so
 the body runs on the thread that owns the state, rather than calling it from the pump/display thread.
+
+### 20.29 The loading update's wrapper scope: stable execution, the loader still dormant
+
+The update never runs bare: its only direct caller is the wrapper `image+0x4FD1AD0`, which sets the global
+"inside loading update" flag `image+0x98C13C4` to 1, calls the update trampoline `0x11F740` (which calls `0x2257700`),
+then calls `0x4FD1B20` and clears the flag. Driving the update without that scope crashes; with it, plus the loader's
+real TLS block and byte 8 = 0 (its per-thread initialiser path), the update runs **stably** (`menus-r77-scope`, 120 s
+ALIVE, 0 exceptions) and the gate advances `0x00 -> 0x01`.
+
+But the loading word still stops at 2, `image+0x78ACB20` records no change, the page owners stay 0 and the captures are
+black. The update body executes yet the loading manager does not dispatch its subscribers; the next increment is the
+wrapper's second half `0x4FD1B20` and the subscriber list itself (the start `0x2355DD0` / walk `0x5AB58E0`), not the
+update call.

@@ -500,8 +500,14 @@ void loading_tick() {
             }
         }
     }
+    // The natural caller (wrapper image+0x4FD1AD0) sets the global "inside loading update" flag
+    // (image+0x98C13C4, RVAs of the wrapper's flag store at 0x4FD1AF0) to 1 around the update and back to 0 after it.
+    // Reproduce that scope: title code inside the update checks it.
+    const std::uint8_t flag_before = image[0x98C13C4u];
+    image[0x98C13C4u] = 1;
     using LoadingUpdate = void (*)();
     reinterpret_cast<LoadingUpdate>(image + 0x2257700u)();
+    image[0x98C13C4u] = flag_before;
     const unsigned count = updates.fetch_add(1, std::memory_order_relaxed) + 1;
     if (count <= 3 || count % 50 == 0) {
         // The update's own gate: DAT_147453ed4/ed5 (RVAs 0x7453ED4/0x7453ED5) decide whether 0x2257700 does any work;

@@ -1976,3 +1976,31 @@ The arm-bit force is a diagnostic, not a fix: it lets the producer enqueue and d
 `0x2218910`), so AC is never set. Next probe: the media tick and opener (`0x24846D0`, `0x2484A90`, `0x2218910`) plus
 the gate/arm sequence, to find what normally sets the arm bits and arms AC in the 0x10/0x20 states. Delivery timing,
 callback order and the subscriber registration are now all verified; no menu pixel is claimed.
+
+### 20.16 The gate/arm byte, a restored gate, the opener, and why the media tick cannot be called from a shim thread
+
+Two corrections and three measured switches from the round-9 probes:
+
+- **The byte at `context+0x3D0` is the boot-media gate itself**, i.e. `image+0x71B9048` (`context` is
+  `image+0x71B8C78`). The producer's enqueue helper `FUN_142217DE0` waits on its bits for the item classes it posts
+  (0x08, 0x10, 0x20); every natural arm has the gate at 0x02.
+- `PALMETTO_TITLE_APPSTATE_ARM_BITS=<hex>` forces a chosen gate mask instead of `PALMETTO_TITLE_APPSTATE_ARM=1`
+  (which ORs 0x38). With 0x1a the poke log reaches selector -> producer -> dispatcher -> handler, the handler sets the
+  event bit (`0x75DF0D8` bit 0 = 1), the state-2 item sets **AD = 1**, and the gate moves 0x02 -> 0x10 -> 0x20. AC stays
+  0: in the 0x10/0x20 states the media tick does not run the opener.
+- `PALMETTO_TITLE_APPSTATE_GATE_RESTORE=1` puts the gate back to 0x02 one second after the dispatch. The title's frame
+  loop then keeps ticking the body (2,300+ entries), but AC is still 0 - the tick is not opening it.
+- `PALMETTO_TITLE_APPSTATE_OPENER=1` calls the title's opener `0x2484A90` from a helper thread (the only AC setter).
+  AC becomes 1 and the present attestation shows a **sustained `body-present-pass` with keys 1/1** - but presentation
+  freezes at 985 presents / 1,578 body entries: the body pass deadlocks the frame loop, exactly like the forced-keys
+  arms in section 20.8. Every capture stays mean RGB 0/0/0.
+- `PALMETTO_TITLE_APPSTATE_TICK=1` calls the media tick `0x24846D0` from a helper thread; it faults at
+  `game+0x24846F6` reading `0x127C8`, so the tick is not callable from a foreign thread (it reads thread-local/pump
+  state).
+
+**Conclusion:** the last edge is the title's own present-side/pump context. The producer, dispatcher, handler, event
+bit and AD are all verified; the opener and body pass only run correctly when they are driven by the title's own media
+tick/pump thread (which is why the shim-thread tick faults), and the present pass itself waits for the frame-consumption
+side. The next engineering step is to schedule the callback/tick on the title's own thread - through its task queue, a
+per-frame hook, or by making the title's pump call our registered handler - rather than calling title code from a shim
+worker thread. No menu pixel is claimed.

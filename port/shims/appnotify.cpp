@@ -134,10 +134,28 @@ HRESULT __stdcall register_app_state_change(Handler callback, void* context, voi
                     std::memcpy(&ring1, base + 0x3c0, sizeof(ring1));
                     std::memcpy(&armed, base + 0x3d0, 1);
                     std::memcpy(&pending, base + 0x3d4, sizeof(pending));
+                    // PALMETTO_TITLE_APPSTATE_GATE_RESTORE=1: put the boot-media gate back to its normal 0x02 after the
+                    // forced arm/dispatch, so the title's own frame loop keeps running instead of parking at 0x20. The
+                    // event bit the handler set and the queued state-2 item then have a running loop to act on.
+                    if (i == 0) {
+                        const char* restore = std::getenv("PALMETTO_TITLE_APPSTATE_GATE_RESTORE");
+                        if (restore && std::strcmp(restore, "1") == 0) {
+                            auto* gate_byte = static_cast<unsigned char*>(context) + 0x3d0;
+                            std::fprintf(stderr, "[rt] appnotify: gate restored 0x%02x -> 0x02\n",
+                                         static_cast<unsigned>(*gate_byte));
+                            *gate_byte = 0x02;
+                            std::fflush(stderr);
+                        }
+                    }
+                    const auto* image = static_cast<const unsigned char*>(context) - 0x71B8C78u;
+                    const unsigned event_byte = image[0x75DF0D8u] & 0x01u;
+                    const unsigned ad = image[0x71B90ADu];
+                    const unsigned ac = image[0x71B90ACu];
                     std::fprintf(stderr,
-                                 "[rt] appnotify monitor +%ds: ring0 0x%08x ring1 0x%016llx armed 0x%02x pending 0x%08x\n",
+                                 "[rt] appnotify monitor +%ds: ring0 0x%08x ring1 0x%016llx gate 0x%02x pending 0x%08x "
+                                 "eventbit %u AD %u AC %u\n",
                                  i + 1, ring0, static_cast<unsigned long long>(ring1),
-                                 static_cast<unsigned>(armed & 0xffu), pending);
+                                 static_cast<unsigned>(armed & 0xffu), pending, event_byte, ad, ac);
                     std::fflush(stderr);
                 }
             });
@@ -146,16 +164,77 @@ HRESULT __stdcall register_app_state_change(Handler callback, void* context, voi
             // mask (+0x3D0) has the item-class bits for the producer's calls (0x08, 0x10, 0x20). The monitor shows the
             // mask stuck at 0x02 in every measured arm, so the producer spins forever. Force those bits for the
             // diagnostic and see whether the dispatcher 0x2217B80 and handler 0x247B500 are then reached.
-            static const bool force_arm = [] {
+            // PALMETTO_TITLE_APPSTATE_ARM=1 ORs 0x38 into the boot-media gate/arm byte; PALMETTO_TITLE_APPSTATE_ARM_BITS=<hex>
+            // forces an explicit mask instead (e.g. "1a" to arm the first two producer classes but not the post-dispatch
+            // one). The byte is image+0x71B9048, i.e. context+0x3D0.
+            static const unsigned arm_bits = [] {
+                const char* text = std::getenv("PALMETTO_TITLE_APPSTATE_ARM_BITS");
+                if (text && *text) {
+                    const unsigned long parsed = std::strtoul(text, nullptr, 16);
+                    if (parsed) return static_cast<unsigned>(parsed & 0xffu);
+                }
                 const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_ARM");
+                return (value && std::strcmp(value, "1") == 0) ? 0x38u : 0u;
+            }();
+            // PALMETTO_TITLE_APPSTATE_OPENER=1: after the dispatch has set the event bit and AD, call the title's own
+            // boot-media opener 0x2484A90 (tail jump 0x2218900 -> 0x2218910, the only AC setter) on a separate thread and
+            // then keep re-opening AC once the present side clears it. This is the diagnostic for a media tick that is not
+            // running in the 0x10/0x20 gate states.
+            static const bool use_opener = [] {
+                const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_OPENER");
                 return value && std::strcmp(value, "1") == 0;
             }();
-            if (force_arm) {
-                auto* armed_byte = static_cast<unsigned char*>(context) + 0x3d0;
-                const unsigned before = *armed_byte;
-                *armed_byte = static_cast<unsigned char>(before | 0x38);
-                std::fprintf(stderr, "[rt] appnotify: arm mask forced 0x%02x -> 0x%02x\n", before,
-                             static_cast<unsigned>(*armed_byte));
+            // PALMETTO_TITLE_APPSTATE_TICK=1: instead of calling the opener directly, call the title's own media tick
+            // 0x24846D0 every 16 ms from a helper thread. The tick is the function that reads the event bit and calls the
+            // opener as part of its schedule (and may also consume/present the frame the body produces).
+            static const bool use_tick = [] {
+                const char* value = std::getenv("PALMETTO_TITLE_APPSTATE_TICK");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            if (use_tick) {
+                std::thread([context] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+                    auto* image = static_cast<unsigned char*>(context) - 0x71B8C78u;
+                    using Tick = void (*)();
+                    auto* tick = reinterpret_cast<Tick>(image + 0x24846D0u);
+                    for (int i = 0; i < 12000; ++i) {
+                        tick();
+                        if ((i % 200) == 0)
+                            std::fprintf(stderr, "[rt] appnotify tick +%d: gate 0x%02x AC %u AD %u eventbit %u\n",
+                                         i, static_cast<unsigned>(image[0x71B9048u]),
+                                         static_cast<unsigned>(image[0x71B90ACu]),
+                                         static_cast<unsigned>(image[0x71B90ADu]),
+                                         static_cast<unsigned>(image[0x75DF0D8u] & 0x01u));
+                        std::fflush(stderr);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    }
+                }).detach();
+            }
+            if (use_opener) {
+                std::thread([context] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+                    auto* image = static_cast<unsigned char*>(context) - 0x71B8C78u;
+                    using Opener = void (*)();
+                    auto* opener = reinterpret_cast<Opener>(image + 0x2484A90u);
+                    for (int i = 0; i < 120; ++i) {
+                        image[0x75DF0D8u] |= 0x01u;
+                        opener();
+                        if (i < 3 || (i % 20) == 0)
+                            std::fprintf(stderr, "[rt] appnotify opener +%d: AC %u AD %u eventbit %u\n",
+                                         i, static_cast<unsigned>(image[0x71B90ACu]),
+                                         static_cast<unsigned>(image[0x71B90ADu]),
+                                         static_cast<unsigned>(image[0x75DF0D8u] & 0x01u));
+                        std::fflush(stderr);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    }
+                }).detach();
+            }
+            if (arm_bits) {
+                auto* gate_byte = static_cast<unsigned char*>(context) + 0x3d0;
+                const unsigned before = *gate_byte;
+                *gate_byte = static_cast<unsigned char>(before | arm_bits);
+                std::fprintf(stderr, "[rt] appnotify: gate/arm byte forced 0x%02x -> 0x%02x (mask 0x%02x)\n", before,
+                             static_cast<unsigned>(*gate_byte), arm_bits);
                 std::fflush(stderr);
             }
             callback(change, context);

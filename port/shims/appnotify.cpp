@@ -363,7 +363,34 @@ HRESULT __stdcall register_app_state_change(Handler callback, void* context, voi
 // The pump hook's entry point: runs on the title's own task-queue-dispatch thread after the configured delay. Title
 // code (producer 0x2218180 -> dispatcher -> handler -> media tick) is called here, on the title's thread; the shim
 // worker path faults when it calls title code (media tick 0x24846F6 reads thread-local/pump state).
+// PALMETTO_TITLE_LOADING_UPDATE=1: drive the title's own loading update (0x2257700, a void TLS function that walks
+// the streaming subscriber list) on the title's media-tick thread at 10 Hz. The measured natural window stops driving it
+// at 58 s, which is why the streaming subscriber start 0x2355DD0 never dispatches and the session-3 record never
+// completes (docs/decomp_first_ui.md sections 20.22-20.23).
+void loading_tick() {
+    static const bool on = [] {
+        const char* value = std::getenv("PALMETTO_TITLE_LOADING_UPDATE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!on || !switch_on()) return;
+    void* context = g_pump_context.load(std::memory_order_relaxed);
+    if (!context) return;
+    static std::atomic<std::uint64_t> last_update_ms{0};
+    static std::atomic<unsigned> updates{0};
+    const std::uint64_t now_ms = GetTickCount64();
+    if (now_ms - last_update_ms.load(std::memory_order_relaxed) < 100) return;
+    last_update_ms.store(now_ms, std::memory_order_relaxed);
+    auto* image = static_cast<unsigned char*>(context) - 0x71B8C78u;
+    using LoadingUpdate = void (*)();
+    reinterpret_cast<LoadingUpdate>(image + 0x2257700u)();
+    const unsigned count = updates.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 3 || count % 50 == 0)
+        std::fprintf(stderr, "[rt] appnotify pump: loading update %u (title thread)\n", count);
+    std::fflush(stderr);
+}
+
 void pump_tick() {
+    loading_tick();
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true))
         std::fprintf(stderr, "[rt] appnotify pump: pump_tick entered (switch %u pump %u)\n",

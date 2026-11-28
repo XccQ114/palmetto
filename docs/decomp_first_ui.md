@@ -2169,3 +2169,17 @@ constants/empty sampled content.
   to a sampled image. The peer ports resolve exactly this by making a console GPU address the texture's identity and
   filling the desktop texture from the title's bytes (section 20.22's slot-70 design); that page-backed placement
   import is the next implementation, not another probe.
+
+### 20.24 Driving the loading update directly is not enough
+
+`PALMETTO_TITLE_LOADING_UPDATE=1` calls the title's own loading update `0x2257700` (void, TLS-based) from the
+media-tick thread at 10 Hz after the trampoline is installed. Measured (`menus-r68-loadupdate2`, 180 s ALIVE): the call
+counter reaches 400+ (`loading update 1..400` lines), but `image+0x78ACB20` never changes (the 2 ms watch records zero
+changes), the page owners stay 0 hits, and every capture is still mean RGB 0/0/0. The session word reaches 3 at 60 s and
+the loop presents 4,485 frames by 152 s, but the streaming subscriber start is still never dispatched by the walk - the
+drive cadence is not the missing condition.
+
+So the streaming start `0x2355DD0` is gated on more than the update being called: the measured update guard is 0,
+the walk `0x5AB58E0` reads a subscriber-list field and dispatches only the subscribers whose state the loading pipeline
+set, and the loading record's own reset/start path needs the object pointers the walk owns. The next probe is the walk
+and its gating field (call `0x5AB58E0` with the loading manager object, or watch its list head), not more update calls.

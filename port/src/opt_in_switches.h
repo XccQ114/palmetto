@@ -337,6 +337,7 @@ inline constexpr Switch kSwitches[] = {
     {"PALMETTO_TITLE_BOOTMEDIA_OPEN", Kind::exact_one, "port/src/main.cpp:10134", true},
     {"PALMETTO_TITLE_CLASS0A_SIZE", Kind::exact_one, "port/src/main.cpp:10047", true},
     {"PALMETTO_TITLE_FRAME_REQUEST", Kind::exact_one, "port/src/main.cpp:10157", true},
+    {"PALMETTO_TITLE_LOADING_UPDATE", Kind::exact_one, "port/shims/appnotify.cpp:372", true},
     {"PALMETTO_TITLE_OUTRECORD_STATE2", Kind::exact_one, "port/src/main.cpp:10066", true},
     {"PALMETTO_TITLE_PEEK", Kind::any_set, "port/shims/d3d12_xs_device.cpp:3580", true},
     {"PALMETTO_TITLE_PRESENT_KEYS", Kind::exact_one, "port/src/main.cpp:10094", true},
